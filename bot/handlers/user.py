@@ -1,6 +1,7 @@
 import html
 import logging
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlparse
 from aiogram import Router, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
@@ -40,14 +41,22 @@ async def _menu_kb(db: Database, has_contest: bool = False) -> InlineKeyboardMar
     )
 
 
-def _build_progress_text(count: int, offset: int = 0, link: str = "") -> str:
+def _build_progress_text(
+    count: int,
+    offset: int = 0,
+    link: str = "",
+    threshold: int = 10,
+) -> str:
     count = max(0, count - offset)
+    threshold = max(1, threshold)
+    tier_2 = threshold * 2
+    tier_3 = threshold * 3
     unlocked = []
-    if count >= 10:
+    if count >= threshold:
         unlocked.append("1 аккаунт")
-    if count >= 20:
+    if count >= tier_2:
         unlocked.append("2 дня рассылки @feAutoSenderbot")
-    if count >= 30:
+    if count >= tier_3:
         unlocked.append("ещё +1 аккаунт")
 
     lines = [f"{EMOJI_PROGRESS} <b>Твой прогресс</b>"]
@@ -59,19 +68,25 @@ def _build_progress_text(count: int, offset: int = 0, link: str = "") -> str:
             suffix = "твои" if "рассылки" in item else "твой"
             lines.append(f"✅ {item} — тоже {suffix}!")
 
-    if count < 10:
-        tier_start, tier_end, next_label = 0, 10, "1 аккаунт"
-    elif count < 20:
-        tier_start, tier_end, next_label = 10, 20, "2 дня рассылки @feAutoSenderbot"
-    elif count < 30:
-        tier_start, tier_end, next_label = 20, 30, "ещё +1 аккаунт"
+    if count < threshold:
+        tier_start, tier_end, next_label = 0, threshold, "1 аккаунт"
+    elif count < tier_2:
+        tier_start, tier_end, next_label = (
+            threshold,
+            tier_2,
+            "2 дня рассылки @feAutoSenderbot",
+        )
+    elif count < tier_3:
+        tier_start, tier_end, next_label = tier_2, tier_3, "ещё +1 аккаунт"
     else:
         tier_start = tier_end = next_label = None
 
     lines.append("")
     if tier_end is not None:
         within = count - tier_start
-        bars = "🟩" * within + "⬜" * (tier_end - tier_start - within)
+        tier_size = tier_end - tier_start
+        filled = min(10, (within * 10) // tier_size)
+        bars = "🟩" * filled + "⬜" * (10 - filled)
         left = tier_end - count
         lines.append(f"{bars}  <b>{count} чел.</b>")
         lines.append(f"➡️ Ещё <b>{left} чел.</b> — {next_label}")
@@ -79,7 +94,11 @@ def _build_progress_text(count: int, offset: int = 0, link: str = "") -> str:
         lines.append("🏆 <b>Максимальный тир!</b> Ждём итогов конкурса.")
 
     if link:
-        lines.append(f"\n{E_LINK} <b>Твоя ссылка:</b>\n<a href=\"{link}\">{link}</a>")
+        safe_link = html.escape(link, quote=True)
+        lines.append(
+            f"\n{E_LINK} <b>Твоя ссылка:</b>\n"
+            f'<a href="{safe_link}">{safe_link}</a>'
+        )
 
     return "\n".join(lines)
 
@@ -96,8 +115,14 @@ async def _handle_referral_param(message: Message, db: Database, ref_param: str)
     is_winner = await db.is_account_recipient(message.from_user.id)
     if is_winner:
         return
-    await db.create_referral(referrer_id, message.from_user.id)
-    logger.info("Referral created: referrer=%d referee=%d", referrer_id, message.from_user.id)
+    if await db.get_user_by_tg_id(referrer_id) is None:
+        return
+    if await db.create_referral(referrer_id, message.from_user.id):
+        logger.info(
+            "Referral created: referrer=%d referee=%d",
+            referrer_id,
+            message.from_user.id,
+        )
 
 
 @router.message(CommandStart())
@@ -113,9 +138,9 @@ async def cmd_start(message: Message, db: Database, config: Config) -> None:
         f"Привет, <b>{name}</b>! 👋\n\n"
         f"Хочешь получить Telegram-аккаунт <b>бесплатно</b>?\n\n"
         f"<b>Награды за участников конкурса:</b>\n"
-        f"• 10 чел. → 1 аккаунт\n"
-        f"• 20 чел. → 2 дня рассылки @feAutoSenderbot\n"
-        f"• 30 чел. → ещё +1 аккаунт\n\n"
+        f"• {config.INVITE_THRESHOLD} чел. → 1 аккаунт\n"
+        f"• {config.INVITE_THRESHOLD * 2} чел. → 2 дня рассылки @feAutoSenderbot\n"
+        f"• {config.INVITE_THRESHOLD * 3} чел. → ещё +1 аккаунт\n\n"
         f"Или купи аккаунт сразу за <b>${config.ACCOUNT_PRICE_USDT}</b> {E_WALLET}\n\n"
         f"Выбирай 👇",
         parse_mode="HTML",
@@ -143,6 +168,10 @@ async def cb_tutorial(callback: CallbackQuery, db: Database, config: Config) -> 
     await callback.answer()
     text = await db.get_setting("tutorial_text", "")
     video_id = await db.get_setting("tutorial_video_id", "")
+    if text:
+        text = text.replace(
+            "{invite_threshold}", str(config.INVITE_THRESHOLD)
+        )
 
     if not text:
         text = (
@@ -152,9 +181,9 @@ async def cb_tutorial(callback: CallbackQuery, db: Database, config: Config) -> 
             f"<b>3.</b> Ты получишь уникальную реферальную ссылку\n"
             f"<b>4.</b> Поделись ею с друзьями\n\n"
             f"<b>Награды:</b>\n"
-            f"• 10 чел. → 1 аккаунт {E_UNLOCK}\n"
-            f"• 20 чел. → 2 дня рассылки @feAutoSenderbot\n"
-            f"• 30 чел. → ещё +1 аккаунт\n\n"
+            f"• {config.INVITE_THRESHOLD} чел. → 1 аккаунт {E_UNLOCK}\n"
+            f"• {config.INVITE_THRESHOLD * 2} чел. → 2 дня рассылки @feAutoSenderbot\n"
+            f"• {config.INVITE_THRESHOLD * 3} чел. → ещё +1 аккаунт\n\n"
             f"{E_WALLET} Не хочешь ждать? Купи аккаунт сразу за "
             f"<b>${config.ACCOUNT_PRICE_USDT}</b>."
         )
@@ -198,14 +227,17 @@ async def cb_tutorial(callback: CallbackQuery, db: Database, config: Config) -> 
 @router.callback_query(F.data == "check_subscription")
 async def cb_check_subscription(callback: CallbackQuery, config: Config, db: Database) -> None:
     await callback.answer()
-    from bot.middlewares.subscription import SubscriptionMiddleware
+    from bot.middlewares.subscription import (
+        SubscriptionMiddleware,
+        is_subscribed_member,
+    )
     SubscriptionMiddleware._cache.pop(callback.from_user.id, None)
 
     try:
         channel = config.CHANNEL_ID.strip()
         chat_id = int(channel) if channel.lstrip("-").isdigit() else channel
         member = await callback.bot.get_chat_member(chat_id, callback.from_user.id)
-        is_sub = member.status in {"member", "administrator", "creator", "restricted"}
+        is_sub = is_subscribed_member(member)
     except Exception:
         is_sub = False
 
@@ -316,7 +348,7 @@ async def cb_confirm_create_contest(
     await db.create_contest(
         owner_tg_id=user.id,
         channel_id=config.CHANNEL_ID,
-        threshold=10,
+        threshold=config.INVITE_THRESHOLD,
         participant_number=participant_number,
         status="pending",
     )
@@ -367,7 +399,7 @@ async def cb_referrals(callback: CallbackQuery, db: Database) -> None:
 
     link = f"https://t.me/{bot_username}?start=ref_{user_id}"
 
-    bars_won = "🟩" * won_count + "⬜" * max(0, 3 - won_count)
+    bars_won = "🟩" * min(won_count, 3) + "⬜" * max(0, 3 - won_count)
     progress_line = f"{bars_won}  <b>{won_count} / 3</b> победивших"
 
     if has_reward:
@@ -442,7 +474,16 @@ async def cb_buy_account(callback: CallbackQuery, db: Database, config: Config) 
         )
         return
 
-    invoice_id = str(invoice["invoice_id"])
+    raw_invoice_id = invoice.get("invoice_id")
+    if raw_invoice_id is None:
+        logger.error("CryptoBot returned an invoice without invoice_id")
+        await callback.message.edit_text(
+            f"{EMOJI_ERROR} Сервис оплаты вернул некорректный счёт. Попробуй позже.",
+            parse_mode="HTML",
+            reply_markup=back_to_menu_kb(),
+        )
+        return
+    invoice_id = str(raw_invoice_id)
     pay_url = (
         invoice.get("bot_invoice_url")
         or invoice.get("pay_url")
@@ -456,16 +497,27 @@ async def cb_buy_account(callback: CallbackQuery, db: Database, config: Config) 
             reply_markup=back_to_menu_kb(),
         )
         return
+    parsed_pay_url = urlparse(pay_url)
+    if parsed_pay_url.scheme != "https" or not parsed_pay_url.netloc:
+        logger.error("CryptoBot invoice %s has invalid payment URL", invoice_id)
+        await callback.message.edit_text(
+            f"{EMOJI_ERROR} Получена некорректная ссылка оплаты. Попробуй позже.",
+            parse_mode="HTML",
+            reply_markup=back_to_menu_kb(),
+        )
+        return
     await db.create_purchase(callback.from_user.id, invoice_id, amount)
 
+    safe_amount = html.escape(amount)
+    safe_pay_url = html.escape(pay_url, quote=True)
     await callback.message.edit_text(
         f"{E_WALLET} <b>Покупка аккаунта</b>\n\n"
-        f"Сумма: <b>{amount} USDT</b>\n\n"
+        f"Сумма: <b>{safe_amount} USDT</b>\n\n"
         f"<b>Как оплатить:</b>\n"
         f"<b>1.</b> Нажми «Я оплатил» — откроется @CryptoBot\n"
         f"<b>2.</b> Выполни оплату\n"
         f"<b>3.</b> Вернись сюда и нажми «Я оплатил»\n\n"
-        f'<a href="{pay_url}">{E_COIN} Оплатить {amount} USDT</a>',
+        f'<a href="{safe_pay_url}">{E_COIN} Оплатить {safe_amount} USDT</a>',
         parse_mode="HTML",
         reply_markup=check_payment_kb(invoice_id),
         disable_web_page_preview=True,
@@ -503,6 +555,7 @@ async def cb_check_payment(
             callback.from_user.id,
             callback.from_user.username,
             notify_admins=False,
+            allow_redelivery=True,
         )
         await callback.message.edit_text(
             (
@@ -539,10 +592,12 @@ async def cb_check_payment(
     except (InvalidOperation, ValueError):
         paid_amount = expected_amount = Decimal("-1")
     payload = str(invoice.get("payload") or "")
+    returned_invoice_id = str(invoice.get("invoice_id") or "")
     if (
-        str(invoice.get("asset", "")).upper() != "USDT"
+        returned_invoice_id != invoice_id
+        or str(invoice.get("asset", "")).upper() != "USDT"
         or paid_amount != expected_amount
-        or (payload and payload != str(callback.from_user.id))
+        or payload != str(callback.from_user.id)
     ):
         logger.error(
             "Invoice validation failed: invoice=%s user=%s asset=%r amount=%r payload=%r",
@@ -681,13 +736,23 @@ async def cb_get_code(callback: CallbackQuery, db: Database, manager) -> None:
 
 
 async def _show_progress(message, contest, db: Database) -> None:
-    text = _build_progress_text(contest.invite_count, contest.invite_count_offset, contest.piarflow_link or "")
+    text = _build_progress_text(
+        contest.invite_count,
+        contest.invite_count_offset,
+        contest.piarflow_link or "",
+        contest.invite_threshold,
+    )
     kb = progress_kb(contest.piarflow_link or "")
     await message.edit_text(text, parse_mode="HTML", reply_markup=kb)
 
 
 async def _show_progress_msg(message: Message, contest, db: Database, send: bool = False) -> None:
-    text = _build_progress_text(contest.invite_count, contest.invite_count_offset, contest.piarflow_link or "")
+    text = _build_progress_text(
+        contest.invite_count,
+        contest.invite_count_offset,
+        contest.piarflow_link or "",
+        contest.invite_threshold,
+    )
     kb = progress_kb(contest.piarflow_link or "")
     if send:
         await message.answer(text, parse_mode="HTML", reply_markup=kb)
@@ -711,6 +776,11 @@ async def cb_ads(callback: CallbackQuery) -> None:
 async def cb_ads_section(callback: CallbackQuery, db: Database) -> None:
     await callback.answer()
     section = callback.data.split(":")[1]
+    if section not in {"project", "sponsor"}:
+        await callback.message.edit_text(
+            "Некорректный раздел.", reply_markup=ads_main_kb()
+        )
+        return
     items = await db.get_ads_items(section)
     label = "📁 Наши проекты" if section == "project" else "💼 Спонсоры"
     if items:
@@ -723,7 +793,13 @@ async def cb_ads_section(callback: CallbackQuery, db: Database) -> None:
 @router.callback_query(F.data.startswith("ads_item:"))
 async def cb_ads_item(callback: CallbackQuery, db: Database) -> None:
     await callback.answer()
-    item_id = int(callback.data.split(":")[1])
+    try:
+        item_id = int(callback.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.message.edit_text(
+            "Некорректный элемент.", reply_markup=ads_main_kb()
+        )
+        return
     item = await db.get_ads_item(item_id)
     if not item:
         await callback.message.edit_text("Элемент не найден.", reply_markup=ads_main_kb())
@@ -744,8 +820,16 @@ async def cb_ads_item(callback: CallbackQuery, db: Database) -> None:
 
 
 @router.callback_query(F.data == "write_review")
-async def cb_write_review(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_write_review(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
     await callback.answer()
+    if not await db.is_account_recipient(callback.from_user.id):
+        await callback.message.edit_text(
+            "Отзыв можно оставить после получения аккаунта.",
+            reply_markup=await _menu_kb(db),
+        )
+        return
     await state.set_state(UserStates.waiting_review)
     await callback.message.edit_text(
         "✍️ <b>Напиши свой отзыв</b>\n\n"

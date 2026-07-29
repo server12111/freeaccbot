@@ -1,3 +1,4 @@
+import html
 import logging
 from typing import Optional
 
@@ -24,18 +25,16 @@ class AccountIssuerService:
         contest_id: Optional[int],
         invite_count: int = 0,
     ) -> Optional[AccountPool]:
-        account = await self._db.claim_free_account()
+        account = await self._db.claim_account_for_user(
+            user_tg_id=user_tg_id,
+            user_username=user_username,
+            contest_id=contest_id,
+        )
         if account is None:
             await self._notify_admins_pool_empty()
             logger.warning("Account pool is empty — cannot issue to %s", user_tg_id)
             return None
 
-        await self._db.record_issued_account(
-            pool_id=account.id,
-            user_tg_id=user_tg_id,
-            user_username=user_username,
-            contest_id=contest_id,
-        )
         delivered = await self.deliver(account, user_tg_id, user_username)
         return account if delivered else None
 
@@ -46,9 +45,21 @@ class AccountIssuerService:
         user_username: Optional[str],
         *,
         notify_admins: bool = True,
+        allow_redelivery: bool = False,
     ) -> bool:
         """Deliver an already reserved account; safe to retry after send errors."""
         phone = account.data.split(":", 1)[0].strip()
+        escaped_phone = html.escape(phone)
+        previous_delivery_state = await self._db.begin_account_delivery(
+            account.id,
+            allow_redelivery=allow_redelivery,
+        )
+        if previous_delivery_state is None:
+            logger.info(
+                "Account #%s delivery skipped: already delivered or in progress",
+                account.id,
+            )
+            return False
 
         from bot.keyboards.inline import get_code_kb, warmup_bot_kb
 
@@ -56,18 +67,25 @@ class AccountIssuerService:
             await self._bot.send_message(
                 user_tg_id,
                 f"{EMOJI_TROPHY} <b>Готово! Вот твой аккаунт:</b>\n\n"
-                f"📱 Номер телефона:\n<code>{phone}</code>\n\n"
+                f"📱 Номер телефона:\n<code>{escaped_phone}</code>\n\n"
                 "Нажми кнопку ниже чтобы получить код входа 👇",
                 reply_markup=get_code_kb(account.id),
                 parse_mode="HTML",
             )
         except Exception as exc:
+            await self._db.finish_account_delivery(
+                account.id,
+                delivered=False,
+                failure_state=previous_delivery_state,
+            )
             logger.warning("Cannot send account to user %s: %s", user_tg_id, exc)
             return False
-        await self._db.mark_account_delivered(account.id)
+        await self._db.finish_account_delivery(account.id, delivered=True)
 
         try:
-            display_name = f"@{user_username}" if user_username else "друг"
+            display_name = html.escape(
+                f"@{user_username}" if user_username else "друг"
+            )
             await self._bot.send_message(
                 user_tg_id,
                 f"🔥 <b>{display_name}, важный совет!</b>\n\n"
@@ -84,11 +102,13 @@ class AccountIssuerService:
             logger.debug("Cannot send warmup hint to user %s: %s", user_tg_id, exc)
 
         if notify_admins:
-            uname = f"@{user_username}" if user_username else str(user_tg_id)
+            uname = html.escape(
+                f"@{user_username}" if user_username else str(user_tg_id)
+            )
             await self._notify_admins(
                 "✅ Аккаунт куплен\n"
                 f"Пользователь: {uname} (id: {user_tg_id})\n"
-                f"Номер: {phone}"
+                f"Номер: {escaped_phone}"
             )
             await self._db.add_log(
                 "account_issued",

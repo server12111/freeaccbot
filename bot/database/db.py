@@ -53,6 +53,19 @@ class Database:
                 if "duplicate column name" not in str(exc).lower():
                     logger.warning("Migration skipped (%s): %s", migration[:60], exc)
         await self._conn.executescript(INDEXES)
+        # Older default tutorial text contained a hard-coded threshold. Only
+        # migrate the built-in template; administrator-written text is kept.
+        await self._conn.execute(
+            """UPDATE settings
+               SET value = REPLACE(
+                   value,
+                   'Когда наберёшь 10 участников — аккаунт придёт автоматически',
+                   'Когда наберёшь {invite_threshold} участников — аккаунт придёт автоматически'
+               )
+               WHERE key = 'tutorial_text'
+                 AND value LIKE '📖 <b>Как получить аккаунт бесплатно:%'
+                 AND value LIKE '%Когда наберёшь 10 участников — аккаунт придёт автоматически%'"""
+        )
         duplicate_cleanup = await self._conn.execute(
             """UPDATE accounts_pool AS candidate
                SET status = 'duplicate'
@@ -84,6 +97,14 @@ class Database:
                 "Disabled %d duplicate account pool entries",
                 duplicate_cleanup.rowcount,
             )
+        # delivered=2 means that a process reserved a Telegram delivery but
+        # stopped before recording its result. A fresh process must retry it.
+        await self._conn.execute(
+            "UPDATE issued_accounts SET delivered = 0 WHERE delivered = 2"
+        )
+        await self._conn.execute(
+            "UPDATE promo_codes SET delivered = 0 WHERE delivered = 2"
+        )
         await self._conn.commit()
 
     async def _migrate_ads_items(self) -> None:
@@ -286,6 +307,31 @@ class Database:
         )
         await self._conn.commit()
 
+    async def claim_account_for_user(
+        self,
+        user_tg_id: int,
+        user_username: Optional[str],
+        contest_id: Optional[int] = None,
+    ) -> Optional[AccountPool]:
+        """Atomically reserve a pool account and create its ownership record."""
+        async with self._account_lock:
+            async with self._transaction() as conn:
+                account = await self._claim_free_account_unlocked(conn)
+                if account is None:
+                    return None
+                await conn.execute(
+                    """INSERT INTO issued_accounts
+                       (pool_id, user_tg_id, user_username, contest_id)
+                       VALUES (?, ?, ?, ?)""",
+                    (
+                        account.id,
+                        user_tg_id,
+                        user_username,
+                        contest_id,
+                    ),
+                )
+                return account
+
     async def is_account_issued_to(self, pool_id: int, user_tg_id: int) -> bool:
         async with self._conn.execute(
             "SELECT 1 FROM issued_accounts WHERE pool_id = ? AND user_tg_id = ? LIMIT 1",
@@ -294,8 +340,45 @@ class Database:
             return await cur.fetchone() is not None
 
     async def mark_account_delivered(self, pool_id: int) -> None:
+        await self.finish_account_delivery(pool_id, delivered=True)
+
+    async def begin_account_delivery(
+        self, pool_id: int, *, allow_redelivery: bool = False
+    ) -> int | None:
+        """Reserve one delivery and return the state that must be restored on failure."""
+        async with self._conn.execute(
+            """UPDATE issued_accounts
+               SET delivered = 2
+               WHERE pool_id = ? AND delivered = 0
+               RETURNING delivered""",
+            (pool_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        previous_state = 0 if row is not None else None
+        if row is None and allow_redelivery:
+            async with self._conn.execute(
+                """UPDATE issued_accounts
+                   SET delivered = 2
+                   WHERE pool_id = ? AND delivered = 1
+                   RETURNING delivered""",
+                (pool_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                previous_state = 1
+        await self._conn.commit()
+        return previous_state
+
+    async def finish_account_delivery(
+        self,
+        pool_id: int,
+        *,
+        delivered: bool,
+        failure_state: int = 0,
+    ) -> None:
         await self._conn.execute(
-            "UPDATE issued_accounts SET delivered = 1 WHERE pool_id = ?", (pool_id,)
+            "UPDATE issued_accounts SET delivered = ? WHERE pool_id = ?",
+            (1 if delivered else failure_state, pool_id),
         )
         await self._conn.commit()
 
@@ -325,6 +408,13 @@ class Database:
 
                 account = await self._claim_free_account_unlocked(conn)
                 if account is None:
+                    await conn.execute(
+                        """UPDATE purchases
+                           SET status = 'paid_pending_stock',
+                               paid_at = COALESCE(paid_at, CURRENT_TIMESTAMP)
+                           WHERE invoice_id = ? AND status != 'paid'""",
+                        (invoice_id,),
+                    )
                     return "no_stock", None
 
                 await conn.execute(
@@ -335,7 +425,8 @@ class Database:
                 )
                 await conn.execute(
                     """UPDATE purchases
-                       SET status = 'paid', pool_id = ?, paid_at = CURRENT_TIMESTAMP
+                       SET status = 'paid', pool_id = ?,
+                           paid_at = COALESCE(paid_at, CURRENT_TIMESTAMP)
                        WHERE invoice_id = ?""",
                     (account.id, invoice_id),
                 )
@@ -501,13 +592,45 @@ class Database:
 
     async def update_contest_invite_count(self, contest_id: int, count: int) -> Contest:
         await self._conn.execute(
-            "UPDATE contests SET invite_count = ? WHERE id = ?", (count, contest_id)
+            """UPDATE contests SET invite_count = ?
+               WHERE id = ? AND status = 'active'""",
+            (max(0, count), contest_id),
         )
         await self._conn.commit()
         async with self._conn.execute(
             "SELECT * FROM contests WHERE id = ?", (contest_id,)
         ) as cur:
-            return Contest(**dict(await cur.fetchone()))
+            row = await cur.fetchone()
+            if row is None:
+                raise ValueError(f"contest {contest_id} does not exist")
+            return Contest(**dict(row))
+
+    async def begin_contest_close(
+        self, contest_id: int
+    ) -> Optional[tuple[Contest, bool]]:
+        """Atomically freeze an active contest counter before reward calculation."""
+        async with self._transaction() as conn:
+            async with conn.execute(
+                "SELECT * FROM contests WHERE id = ?", (contest_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None or row["status"] not in {
+                "active",
+                "reward_pending",
+            }:
+                return None
+            first_attempt = row["status"] == "active"
+            if first_attempt:
+                await conn.execute(
+                    """UPDATE contests SET status = 'reward_pending'
+                       WHERE id = ? AND status = 'active'""",
+                    (contest_id,),
+                )
+                async with conn.execute(
+                    "SELECT * FROM contests WHERE id = ?", (contest_id,)
+                ) as cur:
+                    row = await cur.fetchone()
+            return Contest(**dict(row)), first_attempt
 
     async def mark_contest_account_issued(self, contest_id: int) -> None:
         await self._conn.execute(
@@ -702,15 +825,15 @@ class Database:
             row = await cur.fetchone()
             return Referral(**dict(row)) if row else None
 
-    async def create_referral(self, referrer_tg_id: int, referee_tg_id: int) -> None:
-        try:
-            await self._conn.execute(
-                "INSERT OR IGNORE INTO referrals (referrer_tg_id, referee_tg_id) VALUES (?, ?)",
-                (referrer_tg_id, referee_tg_id),
-            )
-            await self._conn.commit()
-        except Exception:
-            pass
+    async def create_referral(
+        self, referrer_tg_id: int, referee_tg_id: int
+    ) -> bool:
+        cur = await self._conn.execute(
+            "INSERT OR IGNORE INTO referrals (referrer_tg_id, referee_tg_id) VALUES (?, ?)",
+            (referrer_tg_id, referee_tg_id),
+        )
+        await self._conn.commit()
+        return cur.rowcount == 1
 
     async def mark_referral_won(self, referee_tg_id: int) -> None:
         await self._conn.execute(
@@ -750,6 +873,31 @@ class Database:
         ) as cur:
             return [row[0] for row in await cur.fetchall()]
 
+    async def get_unprocessed_winning_referee_ids(self) -> list[int]:
+        """Find finished contest owners whose referral win was not recorded."""
+        async with self._conn.execute(
+            """SELECT DISTINCT r.referee_tg_id
+               FROM referrals r
+               JOIN contests c ON c.owner_tg_id = r.referee_tg_id
+               WHERE r.won = 0 AND c.status = 'finished'
+               ORDER BY r.id"""
+        ) as cur:
+            return [row[0] for row in await cur.fetchall()]
+
+    async def get_eligible_referral_reward_user_ids(self) -> list[int]:
+        """Find referrers who reached three wins but have no reward row."""
+        async with self._conn.execute(
+            """SELECT r.referrer_tg_id
+               FROM referrals r
+               LEFT JOIN referral_rewards rr
+                 ON rr.user_tg_id = r.referrer_tg_id
+               GROUP BY r.referrer_tg_id, rr.id
+               HAVING SUM(CASE WHEN r.won = 1 THEN 1 ELSE 0 END) >= 3
+                  AND rr.id IS NULL
+               ORDER BY MIN(r.id)"""
+        ) as cur:
+            return [row[0] for row in await cur.fetchall()]
+
     async def create_referral_reward(self, user_tg_id: int, pool_id: Optional[int]) -> None:
         await self._conn.execute(
             "INSERT OR IGNORE INTO referral_rewards (user_tg_id, pool_id) VALUES (?, ?)",
@@ -761,7 +909,10 @@ class Database:
 
     async def add_promo_codes(self, codes: list[str], added_by: int) -> int:
         added = 0
-        for code in codes:
+        unique_codes = list(
+            dict.fromkeys(code.strip() for code in codes if code.strip())
+        )
+        for code in unique_codes:
             cur = await self._conn.execute(
                 "INSERT OR IGNORE INTO promo_codes (code, added_by) VALUES (?, ?)",
                 (code, added_by),
@@ -821,8 +972,27 @@ class Database:
                 return "pending_delivery", PromoCode(**dict(row))
 
     async def mark_promo_delivered(self, promo_id: int) -> None:
+        await self.finish_promo_delivery(promo_id, delivered=True)
+
+    async def begin_promo_delivery(self, promo_id: int) -> bool:
+        """Reserve one promo delivery so concurrent retries cannot duplicate it."""
+        async with self._conn.execute(
+            """UPDATE promo_codes
+               SET delivered = 2
+               WHERE id = ? AND delivered = 0
+               RETURNING id""",
+            (promo_id,),
+        ) as cur:
+            reserved = await cur.fetchone() is not None
+        await self._conn.commit()
+        return reserved
+
+    async def finish_promo_delivery(
+        self, promo_id: int, *, delivered: bool
+    ) -> None:
         await self._conn.execute(
-            "UPDATE promo_codes SET delivered = 1 WHERE id = ?", (promo_id,)
+            "UPDATE promo_codes SET delivered = ? WHERE id = ?",
+            (1 if delivered else 0, promo_id),
         )
         await self._conn.commit()
 

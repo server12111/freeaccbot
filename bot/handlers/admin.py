@@ -12,7 +12,12 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import Message, CallbackQuery, FSInputFile
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError
+from telethon.errors import (
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    SessionPasswordNeededError,
+)
 
 from bot.config import Config
 from bot.database.db import Database
@@ -81,11 +86,19 @@ class AdminStates(StatesGroup):
 # ── Entry ──────────────────────────────────────────────────────────────────
 
 @router.message(Command("admin"))
-async def cmd_admin(message: Message, config: Config, db: Database, state: FSMContext) -> None:
-    await state.clear()
+async def cmd_admin(
+    message: Message,
+    config: Config,
+    db: Database,
+    state: FSMContext,
+    manager,
+) -> None:
     if not _is_admin(config, message.from_user.id):
         await message.answer("⛔ Нет доступа.")
         return
+    await _cleanup_pending(message.from_user.id)
+    await manager.cancel_auth()
+    await state.clear()
     free = await db.get_free_accounts_count()
     active = await db.get_active_contests()
     await message.answer(
@@ -98,12 +111,19 @@ async def cmd_admin(message: Message, config: Config, db: Database, state: FSMCo
 
 
 @router.callback_query(F.data == "admin_menu")
-async def cb_admin_menu(callback: CallbackQuery, config: Config, db: Database, state: FSMContext) -> None:
-    await _cleanup_pending(callback.from_user.id)
-    await state.clear()
+async def cb_admin_menu(
+    callback: CallbackQuery,
+    config: Config,
+    db: Database,
+    state: FSMContext,
+    manager,
+) -> None:
     if not _is_admin(config, callback.from_user.id):
         await callback.answer("⛔ Нет доступа.", show_alert=True)
         return
+    await _cleanup_pending(callback.from_user.id)
+    await manager.cancel_auth()
+    await state.clear()
     free = await db.get_free_accounts_count()
     active = await db.get_active_contests()
     await callback.message.edit_text(
@@ -233,7 +253,8 @@ async def handle_add_account_phone(
         _pending_account_auth[message.from_user.id] = {"client": client, "phone": phone}
         await state.set_state(AdminStates.add_account_code)
         await message.answer(
-            f"📨 Код отправлен на <code>{phone}</code>.\n\nВведи код из SMS:",
+            f"📨 Код отправлен на <code>{html.escape(phone)}</code>.\n\n"
+            "Введи код из SMS:",
             parse_mode="HTML",
             reply_markup=cancel_kb(),
         )
@@ -267,14 +288,14 @@ async def handle_add_account_code(
         await state.clear()
         if not added:
             await message.answer(
-                f"⚠️ Аккаунт <code>{phone}</code> уже есть в пуле.",
+                f"⚠️ Аккаунт <code>{html.escape(phone)}</code> уже есть в пуле.",
                 parse_mode="HTML",
                 reply_markup=accounts_menu_kb(),
             )
             return
         await db.add_log("account_added", f"phone={phone}", message.from_user.id)
         await message.answer(
-            f"✅ Аккаунт <code>{phone}</code> добавлен в пул!",
+            f"✅ Аккаунт <code>{html.escape(phone)}</code> добавлен в пул!",
             parse_mode="HTML",
             reply_markup=accounts_menu_kb(),
         )
@@ -283,6 +304,13 @@ async def handle_add_account_code(
         await message.answer("🔐 Введи пароль двухфакторной аутентификации:", reply_markup=cancel_kb())
     except PhoneCodeInvalidError:
         await message.answer("❌ Неверный код. Попробуй ещё раз:", reply_markup=cancel_kb())
+    except PhoneCodeExpiredError:
+        await _cleanup_pending(message.from_user.id)
+        await state.clear()
+        await message.answer(
+            "❌ Код истёк. Начни добавление аккаунта заново.",
+            reply_markup=accounts_menu_kb(),
+        )
     except Exception as exc:
         await _cleanup_pending(message.from_user.id)
         await state.clear()
@@ -313,16 +341,21 @@ async def handle_add_account_2fa(
         await state.clear()
         if not added:
             await message.answer(
-                f"⚠️ Аккаунт <code>{phone}</code> уже есть в пуле.",
+                f"⚠️ Аккаунт <code>{html.escape(phone)}</code> уже есть в пуле.",
                 parse_mode="HTML",
                 reply_markup=accounts_menu_kb(),
             )
             return
         await db.add_log("account_added", f"phone={phone}", message.from_user.id)
         await message.answer(
-            f"✅ Аккаунт <code>{phone}</code> добавлен в пул!",
+            f"✅ Аккаунт <code>{html.escape(phone)}</code> добавлен в пул!",
             parse_mode="HTML",
             reply_markup=accounts_menu_kb(),
+        )
+    except PasswordHashInvalidError:
+        await message.answer(
+            "❌ Неверный пароль двухфакторной аутентификации. Попробуй ещё раз:",
+            reply_markup=cancel_kb(),
         )
     except Exception as exc:
         await _cleanup_pending(message.from_user.id)
@@ -352,10 +385,10 @@ async def _owner_label(db: Database, tg_id: int) -> str:
 
 @router.callback_query(F.data == "list_contests")
 async def cb_list_contests(callback: CallbackQuery, config: Config, db: Database) -> None:
-    await callback.answer()
     if not _is_admin(config, callback.from_user.id):
         await callback.answer()
         return
+    await callback.answer()
     try:
         contests = await db.get_all_contests()
     except Exception as exc:
@@ -405,14 +438,18 @@ async def cmd_contest_detail(message: Message, config: Config, db: Database) -> 
     text = (
         f"🏆 Конкурс #{contest.id}\n\n"
         f"Владелец: {contest.owner_tg_id}\n"
-        f"Канал: {contest.channel_id}\n"
-        f"Статус: {contest.status}\n"
+        f"Канал: {html.escape(contest.channel_id)}\n"
+        f"Статус: {html.escape(contest.status)}\n"
         f"Порог: {contest.invite_threshold}\n"
         f"Приглашено: {contest.invite_count}\n"
-        f"Ссылка: {contest.piarflow_link or 'нет'}\n"
+        f"Ссылка: {html.escape(contest.piarflow_link or 'нет')}\n"
         f"Создан: {contest.created_at[:16]}"
     )
-    await message.answer(text, reply_markup=contest_actions_kb(contest.id, contest.status))
+    await message.answer(
+        text,
+        parse_mode="HTML",
+        reply_markup=contest_actions_kb(contest.id, contest.status),
+    )
 
 
 @router.callback_query(F.data.startswith("contest_detail:"))
@@ -428,11 +465,15 @@ async def cb_contest_detail(callback: CallbackQuery, config: Config, db: Databas
     text = (
         f"🏆 Конкурс #{contest.id}\n\n"
         f"Владелец: {contest.owner_tg_id}\n"
-        f"Статус: {contest.status}\n"
+        f"Статус: {html.escape(contest.status)}\n"
         f"Приглашено: {contest.invite_count}/{contest.invite_threshold}\n"
-        f"Ссылка: {contest.piarflow_link or 'нет'}"
+        f"Ссылка: {html.escape(contest.piarflow_link or 'нет')}"
     )
-    await callback.message.edit_text(text, reply_markup=contest_actions_kb(contest.id, contest.status))
+    await callback.message.edit_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=contest_actions_kb(contest.id, contest.status),
+    )
     await callback.answer()
 
 
@@ -482,7 +523,9 @@ async def cb_settings(callback: CallbackQuery, config: Config, db: Database) -> 
     end_t = await db.get_setting("contest_end_time", "—")
     text = (
         f"⚙️ <b>Настройки</b>\n\n"
-        f"🏆 Тиры: 10 / 20 / 30 участников (фиксированы)\n"
+        f"🏆 Тиры: {config.INVITE_THRESHOLD} / "
+        f"{config.INVITE_THRESHOLD * 2} / "
+        f"{config.INVITE_THRESHOLD * 3} участников\n"
         f"🕐 Расписание: {start_t or '—'} → {end_t or '—'} (Киев)\n"
         f"🔍 Regex: <code>{html.escape(pattern or '(дефолтный)')}</code>"
     )
@@ -554,6 +597,16 @@ async def handle_notify_text(message: Message, config: Config, db: Database, sta
     text = message.text or ""
     if not text:
         await message.answer("❌ Отправь текст уведомления.")
+        return
+    if "{account}" not in text:
+        await message.answer(
+            "❌ Добавь плейсхолдер <code>{account}</code>, "
+            "иначе победитель не увидит номер аккаунта.",
+            parse_mode="HTML",
+        )
+        return
+    if len(text) > 3000:
+        await message.answer("❌ Текст слишком длинный (максимум 3000 символов).")
         return
     await db.set_setting("notify_text", text)
     await state.clear()
@@ -667,7 +720,19 @@ async def cb_set_tutorial_text(callback: CallbackQuery, config: Config, state: F
 async def handle_tutorial_text(message: Message, config: Config, db: Database, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    await db.set_setting("tutorial_text", message.text or "")
+    text = message.text or ""
+    if not text:
+        await message.answer(
+            "❌ Текст не может быть пустым.", reply_markup=cancel_kb()
+        )
+        return
+    if len(text) > 3500:
+        await message.answer(
+            "❌ Текст слишком длинный (максимум 3500 символов).",
+            reply_markup=cancel_kb(),
+        )
+        return
+    await db.set_setting("tutorial_text", text)
     await state.clear()
     await message.answer("✅ Текст туториала сохранён.", reply_markup=settings_menu_kb())
 
@@ -742,7 +807,9 @@ async def handle_reviews_url(message: Message, config: Config, db: Database, sta
     await db.set_setting("reviews_url", val)
     await state.clear()
     await message.answer(
-        f"✅ Ссылка отзывов {'убрана' if not val else f'сохранена: {val}'}",
+        f"✅ Ссылка отзывов "
+        f"{'убрана' if not val else f'сохранена: {html.escape(val)}'}",
+        parse_mode="HTML",
         reply_markup=settings_menu_kb(),
     )
 
@@ -925,7 +992,8 @@ async def cb_admin_promos(callback: CallbackQuery, config: Config, db: Database)
         f"🎟 <b>Промокоды @feAutoSenderbot</b>\n\n"
         f"✅ Свободных: <b>{free}</b>\n"
         f"📤 Выдано: <b>{issued_count}</b>\n\n"
-        f"Промокоды выдаются пользователям при достижении 20 и 30 участников в конкурсе."
+        f"Промокоды выдаются при достижении "
+        f"{config.INVITE_THRESHOLD * 2} участников."
     )
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=promos_admin_kb())
     await callback.answer()
@@ -945,7 +1013,7 @@ async def cb_promos_stats(callback: CallbackQuery, config: Config, db: Database)
     for p in promos:
         icon = "✅" if p.status == "free" else "📤"
         issued_info = f" → {p.issued_to}" if p.issued_to else ""
-        lines.append(f"{icon} <code>{p.code}</code>{issued_info}")
+        lines.append(f"{icon} <code>{html.escape(p.code)}</code>{issued_info}")
     text = "🎟 <b>Последние промокоды:</b>\n\n" + "\n".join(lines)
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=promos_admin_kb())
     await callback.answer()
@@ -1035,6 +1103,7 @@ async def handle_start_time(message: Message, config: Config, db: Database, stat
     if val == "-":
         await db.set_setting("contest_start_time", "")
         await db.set_setting("scheduler_last_launch_date", "")
+        await db.set_setting("scheduler_last_launch_attempt", "")
         await state.clear()
         await message.answer("✅ Автозапуск отключён.", reply_markup=settings_menu_kb())
         return
@@ -1045,6 +1114,7 @@ async def handle_start_time(message: Message, config: Config, db: Database, stat
     clean = f"{int(parts[0]):02d}:{int(parts[1]):02d}"
     await db.set_setting("contest_start_time", clean)
     await db.set_setting("scheduler_last_launch_date", "")
+    await db.set_setting("scheduler_last_launch_attempt", "")
     await state.clear()
     await message.answer(f"✅ Время запуска: <b>{clean}</b> по Киеву", parse_mode="HTML", reply_markup=settings_menu_kb())
 
@@ -1073,6 +1143,7 @@ async def handle_end_time(message: Message, config: Config, db: Database, state:
     if val == "-":
         await db.set_setting("contest_end_time", "")
         await db.set_setting("scheduler_last_close_date", "")
+        await db.set_setting("scheduler_last_close_attempt", "")
         await state.clear()
         await message.answer("✅ Автозавершение отключено.", reply_markup=settings_menu_kb())
         return
@@ -1083,6 +1154,7 @@ async def handle_end_time(message: Message, config: Config, db: Database, state:
     clean = f"{int(parts[0]):02d}:{int(parts[1]):02d}"
     await db.set_setting("contest_end_time", clean)
     await db.set_setting("scheduler_last_close_date", "")
+    await db.set_setting("scheduler_last_close_attempt", "")
     await state.clear()
     await message.answer(f"✅ Время завершения: <b>{clean}</b> по Киеву", parse_mode="HTML", reply_markup=settings_menu_kb())
 
@@ -1090,9 +1162,13 @@ async def handle_end_time(message: Message, config: Config, db: Database, state:
 # ── Userbot auth ───────────────────────────────────────────────────────────
 
 @router.message(Command("auth"))
-async def cmd_auth(message: Message, config: Config, state: FSMContext) -> None:
+async def cmd_auth(
+    message: Message, config: Config, state: FSMContext, manager
+) -> None:
     if not _is_admin(config, message.from_user.id):
         return
+    await _cleanup_pending(message.from_user.id)
+    await manager.cancel_auth()
     await state.clear()
     await state.update_data(auth_target="creator")
     await state.set_state(AdminStates.auth_phone)
@@ -1105,10 +1181,12 @@ async def cmd_auth(message: Message, config: Config, state: FSMContext) -> None:
 
 @router.message(Command("auth_monitor"))
 async def cmd_auth_monitor(
-    message: Message, config: Config, state: FSMContext
+    message: Message, config: Config, state: FSMContext, manager
 ) -> None:
     if not _is_admin(config, message.from_user.id):
         return
+    await _cleanup_pending(message.from_user.id)
+    await manager.cancel_auth()
     await state.clear()
     await state.update_data(auth_target="monitor")
     await state.set_state(AdminStates.auth_phone)
@@ -1160,8 +1238,13 @@ async def handle_auth_code(
         await message.answer("Введи пароль двухфакторной аутентификации:")
     except PhoneCodeInvalidError:
         await message.answer("Неверный код. Попробуй ещё раз:")
+    except PhoneCodeExpiredError:
+        await message.answer("Код истёк. Запусти /auth или /auth_monitor заново.")
+        await manager.cancel_auth()
+        await state.clear()
     except Exception as exc:
         await message.answer(f"Ошибка: {exc}")
+        await manager.cancel_auth()
         await state.clear()
 
 
@@ -1183,8 +1266,13 @@ async def handle_auth_password(
             return
         session_str = await manager.sign_in_2fa(password)
         await _finish_auth(message, config, db, state, manager, monitor, session_str)
+    except PasswordHashInvalidError:
+        await message.answer(
+            "Неверный пароль двухфакторной аутентификации. Попробуй ещё раз:"
+        )
     except Exception as exc:
         await message.answer(f"Ошибка: {exc}")
+        await manager.cancel_auth()
         await state.clear()
 
 
@@ -1256,6 +1344,9 @@ async def cb_admin_add_ads(callback: CallbackQuery, config: Config, state: FSMCo
         await callback.answer()
         return
     ads_type = callback.data.split(":")[1]
+    if ads_type not in {"project", "sponsor"}:
+        await callback.answer("Некорректный тип.", show_alert=True)
+        return
     await state.set_state(AdminStates.waiting_ads_name)
     await state.update_data(ads_type=ads_type)
     label = "проекта" if ads_type == "project" else "спонсора"
@@ -1286,6 +1377,12 @@ async def handle_ads_text(message: Message, config: Config, db: Database, state:
     text = _text(message)
     if not text:
         await message.answer("❌ Текст не может быть пустым.", reply_markup=cancel_kb())
+        return
+    if len(text) > 4000:
+        await message.answer(
+            "❌ Текст слишком длинный (максимум 4000 символов).",
+            reply_markup=cancel_kb(),
+        )
         return
     await db.add_ads_item(data["ads_type"], data["ads_name"], text)
     await state.clear()

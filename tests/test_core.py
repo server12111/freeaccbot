@@ -10,8 +10,11 @@ from types import SimpleNamespace
 
 from telethon.errors import FloodWaitError
 
+from bot.config import Config
 from bot.database.db import Database
 from bot.handlers.user import _build_progress_text
+from bot.middlewares.subscription import is_subscribed_member
+from bot.services.account_issuer import AccountIssuerService
 from bot.services.contest_monitor import ContestMonitorService, _parse_button_stats
 from bot.services.contest_scheduler import ContestSchedulerService
 from bot.storage import prepare_storage
@@ -96,9 +99,69 @@ class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.db.get_issued_accounts_count(), 1)
         self.assertEqual(await self.db.get_free_accounts_count(), 1)
 
+    async def test_account_delivery_reservation_prevents_duplicate_messages(self):
+        await self.db.add_accounts(["+100:session"], 10)
+        await self.db.create_purchase(42, "invoice-delivery", "0.5")
+        _, account = await self.db.fulfill_purchase(
+            "invoice-delivery", 42, "alice"
+        )
+        bot = FakeBot()
+        issuer = AccountIssuerService(
+            bot, self.db, SimpleNamespace(ADMIN_IDS=[])
+        )
+
+        results = await asyncio.gather(
+            issuer.deliver(account, 42, "alice"),
+            issuer.deliver(account, 42, "alice"),
+        )
+
+        self.assertEqual(results.count(True), 1)
+        account_messages = [
+            text for chat_id, text, _ in bot.messages
+            if chat_id == 42 and "+100" in text
+        ]
+        self.assertEqual(len(account_messages), 1)
+
+    async def test_failed_delivery_reservation_can_be_retried(self):
+        await self.db.add_accounts(["+100:session"], 10)
+        account = await self.db.claim_free_account()
+        await self.db.record_issued_account(account.id, 42, "alice", None)
+
+        self.assertEqual(await self.db.begin_account_delivery(account.id), 0)
+        self.assertIsNone(await self.db.begin_account_delivery(account.id))
+        await self.db.finish_account_delivery(
+            account.id, delivered=False, failure_state=0
+        )
+        self.assertEqual(await self.db.begin_account_delivery(account.id), 0)
+        await self.db.finish_account_delivery(account.id, delivered=True)
+        self.assertIsNone(await self.db.begin_account_delivery(account.id))
+        self.assertEqual(
+            await self.db.begin_account_delivery(
+                account.id, allow_redelivery=True
+            ),
+            1,
+        )
+
+    async def test_promo_delivery_reservation_is_idempotent(self):
+        await self.db.add_promo_codes(["PROMO"], 10)
+        contest = await self.db.create_contest(42, "-1001", 5, 1, "active")
+        _, promo = await self.db.claim_contest_reward_promo(contest.id, 42)
+
+        results = await asyncio.gather(
+            self.db.begin_promo_delivery(promo.id),
+            self.db.begin_promo_delivery(promo.id),
+        )
+
+        self.assertEqual(results.count(True), 1)
+        await self.db.finish_promo_delivery(promo.id, delivered=False)
+        self.assertTrue(await self.db.begin_promo_delivery(promo.id))
+
     async def test_paid_purchase_waits_for_stock_and_is_discoverable_for_retry(self):
         await self.db.create_purchase(42, "invoice-waiting", "0.5")
-        await self.db.mark_purchase_awaiting_stock("invoice-waiting")
+        state, account = await self.db.fulfill_purchase(
+            "invoice-waiting", 42, "alice"
+        )
+        self.assertEqual((state, account), ("no_stock", None))
 
         pending = await self.db.get_pending_purchase_deliveries()
         self.assertEqual([item.invoice_id for item in pending], ["invoice-waiting"])
@@ -197,6 +260,58 @@ class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
 
         await scheduler._retry_pending_rewards()
         self.assertEqual(await self.db.get_issued_accounts_count(), 1)
+
+    async def test_contest_uses_its_stored_dynamic_threshold(self):
+        bot = FakeBot()
+        scheduler = ContestSchedulerService(
+            bot, self.db, SimpleNamespace(ADMIN_IDS=[]), manager=None
+        )
+        await self.db.add_accounts(["+100:session"], 10)
+        contest = await self.db.create_contest(42, "-1001", 5, 1, "active")
+        await self.db.update_contest_invite_count(contest.id, 5)
+
+        self.assertTrue(await scheduler.close_contest(contest.id))
+
+        self.assertEqual(
+            (await self.db.get_contest(contest.id)).status, "finished"
+        )
+        self.assertEqual(await self.db.get_issued_accounts_count(), 1)
+
+    async def test_closing_contest_atomically_freezes_invite_count(self):
+        contest = await self.db.create_contest(
+            42, "-1001", 5, 1, "active"
+        )
+        await self.db.update_contest_invite_count(contest.id, 5)
+
+        frozen, first_attempt = await self.db.begin_contest_close(contest.id)
+        after_late_update = await self.db.update_contest_invite_count(
+            contest.id, 15
+        )
+
+        self.assertTrue(first_attempt)
+        self.assertEqual(frozen.status, "reward_pending")
+        self.assertEqual(frozen.invite_count, 5)
+        self.assertEqual(after_late_update.invite_count, 5)
+
+    async def test_disconnected_creator_keeps_contests_pending_for_retry(self):
+        contest = await self.db.create_contest(
+            42, "-1001", 5, 1, "pending"
+        )
+        bot = FakeBot()
+        scheduler = ContestSchedulerService(
+            bot,
+            self.db,
+            SimpleNamespace(ADMIN_IDS=[999]),
+            manager=SimpleNamespace(is_connected=False),
+        )
+
+        self.assertFalse(await scheduler._launch_all_pending())
+
+        self.assertEqual(
+            (await self.db.get_contest(contest.id)).status, "pending"
+        )
+        self.assertFalse(any(chat_id == 42 for chat_id, _, _ in bot.messages))
+        self.assertTrue(any(chat_id == 999 for chat_id, _, _ in bot.messages))
 
     async def test_failed_reward_delivery_retries_same_reserved_account(self):
         class FlakyBot(FakeBot):
@@ -350,8 +465,131 @@ class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(cooldown, 425)
 
+    async def test_fallback_monitor_splits_large_contest_lists(self):
+        contests = [
+            SimpleNamespace(
+                piarflow_msg_id=index,
+                channel_id="-100123",
+            )
+            for index in range(1, 206)
+        ]
+
+        class BatchDb:
+            async def get_active_contests(self):
+                return contests
+
+        class BatchClient:
+            def __init__(self):
+                self.batches = []
+
+            async def get_messages(self, channel_ref, ids):
+                self.batches.append((channel_ref, ids))
+                return []
+
+        client = BatchClient()
+        monitor = ContestMonitorService(
+            BatchDb(), issuer=None, config=SimpleNamespace()
+        )
+
+        self.assertEqual(await monitor.poll_active_contests(client), 0)
+        self.assertEqual([len(ids) for _, ids in client.batches], [100, 100, 5])
+
+    async def test_referral_reward_is_recovered_after_interrupted_close(self):
+        referrer_id = 10
+        await self.db.get_or_create_user(referrer_id, "referrer", "Referrer")
+        for referee_id in (20, 21, 22):
+            await self.db.get_or_create_user(
+                referee_id, f"user{referee_id}", "Winner"
+            )
+            await self.db.create_referral(referrer_id, referee_id)
+            contest = await self.db.create_contest(
+                referee_id, "-1001", 5, referee_id, "active"
+            )
+            await self.db.set_contest_status(contest.id, "finished")
+        await self.db.mark_referral_won(20)
+        await self.db.mark_referral_won(21)
+        await self.db.add_accounts(["+100:session"], 10)
+        scheduler = ContestSchedulerService(
+            FakeBot(),
+            self.db,
+            SimpleNamespace(ADMIN_IDS=[]),
+            manager=None,
+        )
+
+        await scheduler._retry_pending_rewards()
+
+        self.assertEqual(await self.db.count_won_referrals(referrer_id), 3)
+        self.assertTrue(await self.db.has_referral_reward(referrer_id))
+
+    async def test_default_tutorial_uses_threshold_placeholder(self):
+        text = await self.db.get_setting("tutorial_text", "")
+        self.assertIn("{invite_threshold}", text)
+
 
 class UserbotManagerTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_button_participant_number_is_exact(self):
+        self.assertEqual(
+            UserbotManager._button_participant_number("1 участник · 5"), 1
+        )
+        self.assertEqual(
+            UserbotManager._button_participant_number("11 участников · 5"), 11
+        )
+        self.assertIsNone(
+            UserbotManager._button_participant_number("итог: 1 участник")
+        )
+
+    async def test_click_button_prefers_exact_label(self):
+        clicked = []
+
+        class FakeMessage:
+            reply_markup = SimpleNamespace(
+                rows=[
+                    SimpleNamespace(
+                        buttons=[
+                            SimpleNamespace(text="10", data=b"ten"),
+                            SimpleNamespace(text="1", data=b"one"),
+                        ]
+                    )
+                ]
+            )
+
+            async def click(self, *, data):
+                clicked.append(data)
+
+        manager = UserbotManager(SimpleNamespace())
+
+        self.assertTrue(await manager._click_button(FakeMessage(), "1"))
+        self.assertEqual(clicked, [b"one"])
+
+    async def test_existing_contest_scan_does_not_confuse_1_with_11(self):
+        def message(msg_id, label):
+            return SimpleNamespace(
+                id=msg_id,
+                reply_markup=SimpleNamespace(
+                    rows=[
+                        SimpleNamespace(
+                            buttons=[SimpleNamespace(text=label)]
+                        )
+                    ]
+                ),
+            )
+
+        class FakeClient:
+            async def get_messages(self, channel_ref, limit):
+                return [
+                    message(11, "11 участников · 2"),
+                    message(12, "1 участник · 3"),
+                ]
+
+        manager = UserbotManager(
+            SimpleNamespace(CHANNEL_ID="-1001234567890", CHANNEL_USERNAME="")
+        )
+        manager._client = FakeClient()
+
+        link = await manager._find_existing_contest_link(1)
+
+        self.assertEqual(link, "https://t.me/c/1234567890/12")
+
     async def test_targeted_entity_warmup_does_not_block_startup(self):
         entity_started = asyncio.Event()
         requested_entities = []
@@ -617,6 +855,91 @@ class PureFunctionTestCase(unittest.TestCase):
                 )
             finally:
                 conn.close()
+
+    def test_prepare_storage_replaces_empty_target_with_legacy_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "legacy.db"
+            target = root / "persistent" / "bot.db"
+            target.parent.mkdir(parents=True)
+            target.touch()
+            conn = sqlite3.connect(source)
+            conn.execute("CREATE TABLE marker (value TEXT)")
+            conn.execute("INSERT INTO marker VALUES ('kept')")
+            conn.commit()
+            conn.close()
+
+            from unittest.mock import patch
+
+            with patch("bot.storage.LEGACY_DATABASE_PATH", source):
+                self.assertTrue(
+                    prepare_storage(
+                        str(target),
+                        str(root / "sessions"),
+                        str(root / "backups"),
+                    )
+                )
+
+            conn = sqlite3.connect(target)
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM marker").fetchone()[0],
+                    "kept",
+                )
+            finally:
+                conn.close()
+
+    def test_config_rejects_non_finite_price_and_invalid_channel(self):
+        config = Config()
+        config.BOT_TOKEN = "123:token"
+        config.USERBOT_API_ID = 0
+        config.USERBOT_API_HASH = ""
+        config.ACCOUNT_PRICE_USDT = "NaN"
+        config.CHANNEL_ID = ""
+        with self.assertRaisesRegex(RuntimeError, "finite"):
+            config.validate()
+
+        config.ACCOUNT_PRICE_USDT = "0.5"
+        config.CHANNEL_ID = "4477541143"
+        with self.assertRaisesRegex(RuntimeError, "supergroup/channel"):
+            config.validate()
+
+    def test_restricted_member_requires_is_member_flag(self):
+        self.assertFalse(
+            is_subscribed_member(SimpleNamespace(status="restricted"))
+        )
+        self.assertFalse(
+            is_subscribed_member(
+                SimpleNamespace(status="restricted", is_member=False)
+            )
+        )
+        self.assertTrue(
+            is_subscribed_member(
+                SimpleNamespace(status="restricted", is_member=True)
+            )
+        )
+
+    def test_scheduler_catches_up_but_does_not_launch_after_daytime_close(self):
+        from datetime import datetime
+        from bot.services.contest_scheduler import KYIV
+
+        scheduler = ContestSchedulerService(
+            FakeBot(),
+            db=None,
+            config=SimpleNamespace(ADMIN_IDS=[]),
+            manager=None,
+        )
+        now = datetime(2026, 7, 29, 12, 30, tzinfo=KYIV)
+
+        self.assertTrue(
+            scheduler._should_fire(now, "09:00", "2026-07-29", "launch")
+        )
+        self.assertFalse(
+            scheduler._launch_window_open(now, "09:00", "12:00")
+        )
+        self.assertTrue(
+            scheduler._launch_window_open(now, "09:00", "21:00")
+        )
 
     def test_bothost_data_dir_is_used_for_persistent_storage(self):
         with tempfile.TemporaryDirectory() as tmp:

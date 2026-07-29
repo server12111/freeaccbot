@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from bot.services.account_issuer import AccountIssuerService
 
 logger = logging.getLogger(__name__)
+POLL_BATCH_SIZE = 100
 
 
 def _parse_button_stats(button_text: str) -> Optional[tuple[int, int]]:
@@ -41,9 +42,9 @@ class ContestMonitorService:
         try:
             m = re.search(pattern, text)
             if m:
-                return int(m.group(1))
-        except Exception:
-            pass
+                return max(0, int(m.group(1)))
+        except (IndexError, TypeError, ValueError, re.error) as exc:
+            logger.warning("Invalid invite-count regex result: %s", exc)
         return None
 
     async def process_update(self, message) -> None:
@@ -67,13 +68,13 @@ class ContestMonitorService:
             except Exception:
                 pass
 
-        full_text = (message.text or message.message or "") + "\n" + "\n".join(button_texts)
-        await self._db.add_log(
-            "channel_update",
-            f"msg_id={message.id} buttons={button_texts} preview={full_text[:150]!r}",
+        logger.debug(
+            "Channel update msg_id=%s buttons=%r",
+            message.id,
+            button_texts,
         )
 
-        contest = await self._db.get_contest_by_piarflow_msg(message.id)
+        message_contest = await self._db.get_contest_by_piarflow_msg(message.id)
 
         for btn_text in button_texts:
             parsed = _parse_button_stats(btn_text)
@@ -83,9 +84,8 @@ class ContestMonitorService:
             custom = await self._custom_invite_count(btn_text)
             invite_count = custom if custom is not None else default_invite_count
 
-            if contest and contest.participant_number != participant_number:
-                contest = await self._db.get_contest_by_participant_number(participant_number)
-            elif contest is None:
+            contest = message_contest
+            if contest is None or contest.participant_number != participant_number:
                 contest = await self._db.get_contest_by_participant_number(participant_number)
 
             if contest is None:
@@ -99,7 +99,16 @@ class ContestMonitorService:
                 await self._db.set_contest_piarflow(contest.id, message.id, contest.piarflow_link)
                 contest = await self._db.get_contest(contest.id)
 
-            await self._db.update_contest_invite_count(contest.id, invite_count)
+            if contest.invite_count == invite_count:
+                continue
+            updated = await self._db.update_contest_invite_count(
+                contest.id, invite_count
+            )
+            if (
+                updated.status != "active"
+                or updated.invite_count != invite_count
+            ):
+                continue
             logger.info(
                 "Contest #%d (participant %d, user %d): invites %d",
                 contest.id, participant_number, contest.owner_tg_id, invite_count,
@@ -128,31 +137,33 @@ class ContestMonitorService:
             by_channel.setdefault(channel_ref, []).append(contest)
 
         for channel_ref, channel_contests in by_channel.items():
-            try:
-                message_ids = [
-                    contest.piarflow_msg_id for contest in channel_contests
-                ]
-                msgs = await client.get_messages(
-                    channel_ref,
-                    ids=message_ids,
-                )
-                for message in msgs or []:
-                    if message:
-                        await self.process_update(message)
-            except FloodWaitError as exc:
-                cooldown = int(exc.seconds) + 5
-                logger.warning(
-                    "Fallback monitor received FloodWait (%ss); "
-                    "next poll delayed for %ss",
-                    exc.seconds,
-                    cooldown,
-                )
-                return cooldown
-            except Exception as exc:
-                logger.warning(
-                    "Fallback poll failed for channel %s (%d contests): %s",
-                    channel_ref,
-                    len(channel_contests),
-                    exc,
-                )
+            for start in range(0, len(channel_contests), POLL_BATCH_SIZE):
+                batch = channel_contests[start:start + POLL_BATCH_SIZE]
+                try:
+                    message_ids = [
+                        contest.piarflow_msg_id for contest in batch
+                    ]
+                    msgs = await client.get_messages(
+                        channel_ref,
+                        ids=message_ids,
+                    )
+                    for message in msgs or []:
+                        if message:
+                            await self.process_update(message)
+                except FloodWaitError as exc:
+                    cooldown = int(exc.seconds) + 5
+                    logger.warning(
+                        "Fallback monitor received FloodWait (%ss); "
+                        "next poll delayed for %ss",
+                        exc.seconds,
+                        cooldown,
+                    )
+                    return cooldown
+                except Exception as exc:
+                    logger.warning(
+                        "Fallback poll failed for channel %s (%d contests): %s",
+                        channel_ref,
+                        len(batch),
+                        exc,
+                    )
         return 0

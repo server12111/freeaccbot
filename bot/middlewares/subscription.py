@@ -10,8 +10,6 @@ from bot.database.db import Database
 
 logger = logging.getLogger(__name__)
 
-_SUBSCRIBED_STATUSES = {"member", "administrator", "creator", "restricted"}
-
 # Callbacks/commands that bypass the subscription check
 _BYPASS_CALLBACKS = {"check_subscription", "cancel_payment"}
 _BYPASS_CALLBACK_PREFIXES = ("check_payment:", "get_code:")
@@ -21,6 +19,16 @@ _BYPASS_COMMANDS = {"/start"}
 def _chat_ref(value: str):
     value = value.strip()
     return int(value) if value.lstrip("-").isdigit() else value
+
+
+def is_subscribed_member(member) -> bool:
+    status = getattr(member, "status", "")
+    status = getattr(status, "value", status)
+    if status in {"member", "administrator", "creator"}:
+        return True
+    if status == "restricted":
+        return bool(getattr(member, "is_member", False))
+    return False
 
 
 class SubscriptionMiddleware(BaseMiddleware):
@@ -88,7 +96,7 @@ class SubscriptionMiddleware(BaseMiddleware):
                     bot = event.bot
 
                 member = await bot.get_chat_member(_chat_ref(channel_id), from_user.id)
-                is_sub = member.status in _SUBSCRIBED_STATUSES
+                is_sub = is_subscribed_member(member)
             except Exception as exc:
                 logger.warning("Subscription check failed for %s: %s", from_user.id, exc)
                 is_sub = True  # fail open — don't block on error

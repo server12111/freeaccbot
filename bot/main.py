@@ -81,8 +81,8 @@ async def main() -> None:
     async def _error_handler(event: ErrorEvent) -> bool:
         exc = event.exception
         logger.error(
-            "Unhandled error in update %s: %s",
-            event.update,
+            "Unhandled error in update_id=%s: %s",
+            getattr(event.update, "update_id", "?"),
             exc,
             exc_info=(type(exc), exc, exc.__traceback__),
         )
@@ -95,10 +95,7 @@ async def main() -> None:
         return True
 
     try:
-        await asyncio.wait_for(userbot.start(monitor), timeout=30)
-    except asyncio.TimeoutError:
-        logger.warning("Userbot connection timed out — bot starts without userbot")
-        await userbot.stop()
+        await userbot.start(monitor)
     except Exception as exc:
         logger.warning("Userbot failed to start: %s — bot starts without userbot", exc)
         await userbot.stop()

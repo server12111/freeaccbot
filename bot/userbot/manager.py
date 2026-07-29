@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Optional
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
+from telethon.utils import get_peer_id
 
 if TYPE_CHECKING:
     from bot.services.contest_monitor import ContestMonitorService
@@ -23,6 +24,7 @@ class UserbotManager:
         self._client: Optional[TelegramClient] = None
         self._monitor_client: Optional[TelegramClient] = None
         self._primary_user_id: Optional[int] = None
+        self._monitor_user_id: Optional[int] = None
         self._monitor: Optional["ContestMonitorService"] = None
         self._polling_task: Optional[asyncio.Task] = None
         self._entity_warmup_task: Optional[asyncio.Task] = None
@@ -64,7 +66,29 @@ class UserbotManager:
             logger.warning("Userbot API credentials not set — userbot disabled")
             return
         if self._config.USERBOT_SESSION:
-            await self._connect(refresh_monitoring=False)
+            try:
+                await asyncio.wait_for(
+                    self._connect(refresh_monitoring=False),
+                    timeout=30,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Creator userbot connection timed out; bot continues without creation"
+                )
+                if self._client and self._client.is_connected():
+                    await self._client.disconnect()
+                self._client = None
+                self._primary_user_id = None
+            except Exception as exc:
+                logger.warning(
+                    "Creator userbot failed to start: %s; "
+                    "bot continues without contest creation",
+                    exc,
+                )
+                if self._client and self._client.is_connected():
+                    await self._client.disconnect()
+                self._client = None
+                self._primary_user_id = None
         else:
             logger.warning(
                 "USERBOT_SESSION is empty — userbot not connected. "
@@ -73,7 +97,14 @@ class UserbotManager:
 
         if getattr(self._config, "MONITOR_USERBOT_SESSION", ""):
             try:
-                await self.connect_monitor(refresh_monitoring=False)
+                await asyncio.wait_for(
+                    self.connect_monitor(refresh_monitoring=False),
+                    timeout=20,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Monitor userbot connection timed out — using creator fallback"
+                )
             except Exception as exc:
                 logger.warning(
                     "Dedicated monitor userbot failed to start: %s — "
@@ -106,6 +137,7 @@ class UserbotManager:
         self._client = None
         self._primary_user_id = None
         self.__dict__.pop("_pf_entity", None)
+        self.__dict__.pop("_verified_channel_username", None)
         try:
             session = StringSession(self._config.USERBOT_SESSION)
         except ValueError as exc:
@@ -136,6 +168,19 @@ class UserbotManager:
             return False
         me = await self._client.get_me()
         self._primary_user_id = me.id
+        if (
+            self._monitor_client is not None
+            and self._monitor_client.is_connected()
+            and self._monitor_user_id == me.id
+        ):
+            logger.warning(
+                "Monitor session belongs to the newly connected creator "
+                "account (%s); disabling the duplicate monitor",
+                me.id,
+            )
+            await self._monitor_client.disconnect()
+            self._monitor_client = None
+            self._monitor_user_id = None
         logger.info(
             "Creator userbot connected: id=%s username=%s",
             me.id,
@@ -168,6 +213,7 @@ class UserbotManager:
         if self._monitor_client and self._monitor_client.is_connected():
             await self._monitor_client.disconnect()
         self._monitor_client = None
+        self._monitor_user_id = None
 
         session_string = getattr(
             self._config, "MONITOR_USERBOT_SESSION", ""
@@ -219,6 +265,7 @@ class UserbotManager:
                 return False
 
             self._monitor_client = client
+            self._monitor_user_id = me.id
             logger.info(
                 "Monitor userbot connected: id=%s username=%s",
                 me.id,
@@ -323,6 +370,7 @@ class UserbotManager:
         if self._monitor_client and self._monitor_client.is_connected():
             await self._monitor_client.disconnect()
         self._monitor_client = None
+        self._monitor_user_id = None
         if self._client and self._client.is_connected():
             await self._client.disconnect()
         self._client = None
@@ -393,6 +441,9 @@ class UserbotManager:
         while True:
             delay = 60
             try:
+                if client is self._client and self._creation_lock.locked():
+                    await asyncio.sleep(delay)
+                    continue
                 cooldown = await self._monitor.poll_active_contests(client)
                 if cooldown:
                     delay = max(delay, int(cooldown))
@@ -446,16 +497,21 @@ class UserbotManager:
                 self._client.remove_event_handler(h)
 
     async def _click_button(self, msg, text: str) -> bool:
-        """Click inline button whose label contains `text` (case-insensitive)."""
+        """Click an exact label first, then fall back to a substring match."""
         if not msg or not msg.reply_markup:
             logger.warning("_click_button: no markup, looking for '%s'", text)
             return False
-        all_btns = []
+        buttons = []
         for row in msg.reply_markup.rows:
             for btn in row.buttons:
                 btn_text = getattr(btn, "text", "") or ""
-                all_btns.append(repr(btn_text))
-                if text.lower() in btn_text.lower():
+                buttons.append((btn, btn_text))
+        needle = text.casefold().strip()
+        for exact in (True, False):
+            for btn, btn_text in buttons:
+                candidate = btn_text.casefold().strip()
+                matches = candidate == needle if exact else needle in candidate
+                if matches:
                     try:
                         await msg.click(data=btn.data)
                         logger.info("Clicked button '%s'", btn_text)
@@ -463,8 +519,27 @@ class UserbotManager:
                     except Exception as exc:
                         logger.warning("Click '%s' failed: %s", text, exc)
                         return False
-        logger.warning("Button '%s' not found. Available: %s", text, all_btns)
+        logger.warning(
+            "Button '%s' not found. Available: %s",
+            text,
+            [repr(label) for _, label in buttons],
+        )
         return False
+
+    @staticmethod
+    def _extract_channel_id_from_button(button) -> Optional[int]:
+        data = getattr(button, "data", None)
+        if not data:
+            return None
+        try:
+            parts = data.decode("utf-8", errors="ignore").split(":")
+            for part in reversed(parts):
+                part = part.strip()
+                if part.lstrip("-").isdigit() and len(part) >= 8:
+                    return int(part)
+        except (AttributeError, UnicodeError):
+            return None
+        return None
 
     @staticmethod
     def _extract_channel_id_from_select(msg) -> Optional[int]:
@@ -477,17 +552,26 @@ class UserbotManager:
             return None
         for row in msg.reply_markup.rows:
             for btn in row.buttons:
-                data = getattr(btn, "data", None)
-                if not data:
-                    continue
-                try:
-                    parts = data.decode("utf-8", errors="ignore").split(":")
-                    for part in reversed(parts):
-                        part = part.strip()
-                        if part.lstrip("-").isdigit() and len(part) >= 8:
-                            return int(part)
-                except Exception:
-                    pass
+                channel_id = UserbotManager._extract_channel_id_from_button(btn)
+                if channel_id is not None:
+                    return channel_id
+        return None
+
+    async def _click_channel_button(self, msg, channel_id: int) -> Optional[int]:
+        """Select the configured publish channel by callback-data ID."""
+        if not msg or not msg.reply_markup:
+            return None
+        for row in msg.reply_markup.rows:
+            for button in row.buttons:
+                button_channel_id = self._extract_channel_id_from_button(button)
+                if button_channel_id == channel_id:
+                    await msg.click(data=button.data)
+                    logger.info("Selected publish channel by id=%s", channel_id)
+                    return button_channel_id
+        logger.error(
+            "Configured channel %s is absent in PiarFlowBot channel selection",
+            channel_id,
+        )
         return None
 
     @staticmethod
@@ -523,6 +607,11 @@ class UserbotManager:
             return int(m.group(1))
         return None
 
+    @staticmethod
+    def _button_participant_number(text: str) -> Optional[int]:
+        match = re.match(r"^\s*(\d+)\s*участник(?:а|ов)?\b", text, re.IGNORECASE)
+        return int(match.group(1)) if match else None
+
     # ── PiarFlowBot contest creation ───────────────────────────────────────
 
     async def create_piarflow_contest(
@@ -539,7 +628,7 @@ class UserbotManager:
         Returns the contest link on success, None on failure.
         Serialised via lock — only one creation at a time.
         """
-        if not self._client:
+        if not self.is_connected:
             logger.error("create_piarflow_contest: client not connected")
             return None
 
@@ -552,6 +641,25 @@ class UserbotManager:
             for attempt in range(1, MAX_RETRIES + 1):
                 retry_delay = RETRY_DELAY
                 try:
+                    existing_link = await self._find_existing_contest_link(
+                        participant_number
+                    )
+                    if existing_link:
+                        msg_id = self._extract_msg_id(existing_link)
+                        await db.set_contest_piarflow(
+                            contest_id, msg_id, existing_link
+                        )
+                        await db.add_log(
+                            "piarflow_contest_recovered",
+                            f"contest={contest_id} participant={participant_number} "
+                            f"link={existing_link}",
+                        )
+                        logger.info(
+                            "Contest #%d recovered from channel: %s",
+                            contest_id,
+                            existing_link,
+                        )
+                        return existing_link
                     link = await self._run_piarflow_flow(
                         contest_id, participant_number, username_text
                     )
@@ -614,6 +722,55 @@ class UserbotManager:
 
         return None
 
+    async def _find_existing_contest_link(
+        self, participant_number: int
+    ) -> Optional[str]:
+        """Find an already-published post before starting a destructive retry."""
+        channel_username = await self._get_verified_channel_username()
+        channel_id = int(self._config.CHANNEL_ID)
+        channel_ref = channel_username or channel_id
+        messages = await self._client.get_messages(channel_ref, limit=50)
+        for message in messages:
+            if not message.reply_markup:
+                continue
+            for row in message.reply_markup.rows:
+                for button in row.buttons:
+                    button_number = self._button_participant_number(
+                        getattr(button, "text", "") or ""
+                    )
+                    if button_number == participant_number:
+                        if channel_username:
+                            return (
+                                f"https://t.me/{channel_username}/{message.id}"
+                            )
+                        peer_id = str(abs(channel_id))
+                        if peer_id.startswith("100"):
+                            peer_id = peer_id[3:]
+                        return f"https://t.me/c/{peer_id}/{message.id}"
+        return None
+
+    async def _get_verified_channel_username(self) -> str:
+        if hasattr(self, "_verified_channel_username"):
+            return self._verified_channel_username
+        channel_username = (
+            getattr(self._config, "CHANNEL_USERNAME", "") or ""
+        ).strip().lstrip("@")
+        if not channel_username:
+            self._verified_channel_username = ""
+            return ""
+
+        entity = await self._client.get_entity(channel_username)
+        actual_channel_id = get_peer_id(entity)
+        configured_channel_id = int(self._config.CHANNEL_ID)
+        if actual_channel_id != configured_channel_id:
+            raise RuntimeError(
+                "CHANNEL_USERNAME points to another channel: "
+                f"{channel_username}={actual_channel_id}, "
+                f"CHANNEL_ID={configured_channel_id}"
+            )
+        self._verified_channel_username = channel_username
+        return channel_username
+
     async def _run_piarflow_flow(
         self,
         contest_id: int,
@@ -623,10 +780,9 @@ class UserbotManager:
         c = self._client
         pf = await self._resolve_piarflow()
         channel_id = int(self._config.CHANNEL_ID)
-        invite_threshold = getattr(self._config, "INVITE_THRESHOLD", 10)
+        channel_username = await self._get_verified_channel_username()
 
         # Register channel listener BEFORE the flow to catch the published post
-        btn_needle = f"{participant_number} участник"
         chan_future: asyncio.Future = asyncio.get_running_loop().create_future()
 
         async def _chan_post_handler(event):
@@ -638,7 +794,7 @@ class UserbotManager:
             for row in msg.reply_markup.rows:
                 for btn in row.buttons:
                     t = getattr(btn, "text", "") or ""
-                    if btn_needle in t:
+                    if self._button_participant_number(t) == participant_number:
                         logger.info(
                             "Channel post detected for participant #%d, msg_id=%d",
                             participant_number, msg.id,
@@ -650,7 +806,7 @@ class UserbotManager:
         try:
             return await self._pf_steps(
                 c, pf, contest_id, participant_number, username_text,
-                invite_threshold, chan_future, channel_id,
+                chan_future, channel_id, channel_username,
             )
         finally:
             self._client.remove_event_handler(_chan_post_handler)
@@ -662,17 +818,15 @@ class UserbotManager:
         contest_id: int,
         participant_number: int,
         username_text: str,
-        invite_threshold: int,
         chan_future: asyncio.Future,
         channel_id: int,
+        channel_username: str,
     ) -> Optional[str]:
         def listen():
             return self._pf_listen(pf)
 
         async def wait(f, h, t=8):
             return await self._pf_wait(f, h, t)
-
-        btn_needle = f"{participant_number} участник"
 
         # ── 1: /start ──────────────────────────────────────────────────────
         f, h = listen()
@@ -820,10 +974,10 @@ class UserbotManager:
         # Extract the real channel_id from PiarFlowBot's channel selection
         # button data (format: b"contests:...:CHANNEL_ID"), which is more
         # reliable than the config value.
-        effective_channel_id = self._extract_channel_id_from_select(msg) or channel_id
-        logger.info("PF publish channel_id: %d (config: %d)", effective_channel_id, channel_id)
+        effective_channel_id = channel_id
+        logger.info("PF publish channel_id: %d", effective_channel_id)
         peer_id = str(abs(effective_channel_id))[3:]  # -100XXXXXXXXXX → XXXXXXXXXX
-        chan_username = getattr(self._config, "CHANNEL_USERNAME", "").strip().lstrip("@")
+        chan_username = channel_username
 
         def _build_link(msg_id: int) -> str:
             if chan_username:
@@ -832,8 +986,25 @@ class UserbotManager:
 
         # ── 15: Select channel — publishes contest to channel ─────────────
         f, h = listen()
-        await self._click_button(msg, "Бесплатные")
-        await wait(f, h, 12)  # management page — ignore content, already published
+        selected_channel_id = await self._click_channel_button(msg, channel_id)
+        if selected_channel_id is None:
+            for handler in h:
+                self._client.remove_event_handler(handler)
+            return None
+        published_response = await wait(f, h, 12)
+        response_link = self._extract_link(published_response)
+        expected_link_prefix = (
+            f"https://t.me/{chan_username}/"
+            if chan_username
+            else f"https://t.me/c/{peer_id}/"
+        )
+        response_msg_id = None
+        if response_link and response_link.startswith(expected_link_prefix):
+            response_msg_id = self._extract_msg_id(response_link)
+        if response_msg_id is not None:
+            link = _build_link(response_msg_id)
+            logger.info("Contest #%d link (PiarFlow response): %s", contest_id, link)
+            return link
 
         # ── Obtain channel post link ─────────────────────────────────────
 
@@ -856,7 +1027,7 @@ class UserbotManager:
                 for row in m.reply_markup.rows:
                     for btn in row.buttons:
                         t = getattr(btn, "text", "") or ""
-                        if btn_needle in t:
+                        if self._button_participant_number(t) == participant_number:
                             link = _build_link(m.id)
                             logger.info("Contest #%d link (scan): %s", contest_id, link)
                             return link
@@ -914,16 +1085,28 @@ class UserbotManager:
     # ── Auth helpers ───────────────────────────────────────────────────────
 
     async def send_code(self, phone: str) -> None:
-        if self._auth_client and self._auth_client.is_connected():
-            await self._auth_client.disconnect()
+        await self.cancel_auth()
         self._auth_client = TelegramClient(
             StringSession(""),
             self._config.USERBOT_API_ID,
             self._config.USERBOT_API_HASH,
         )
-        await self._auth_client.connect()
-        await self._auth_client.send_code_request(phone)
-        self._auth_phone = phone
+        try:
+            await self._auth_client.connect()
+            await self._auth_client.send_code_request(phone)
+            self._auth_phone = phone
+        except Exception:
+            await self.cancel_auth()
+            raise
+
+    async def cancel_auth(self) -> None:
+        if self._auth_client and self._auth_client.is_connected():
+            try:
+                await self._auth_client.disconnect()
+            except Exception as exc:
+                logger.debug("Cannot disconnect auth client: %s", exc)
+        self._auth_client = None
+        self._auth_phone = None
 
     async def sign_in(self, code: str) -> str:
         if not self._auth_client or not self._auth_phone:

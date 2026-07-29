@@ -86,5 +86,18 @@ class Config:
             price = Decimal(self.ACCOUNT_PRICE_USDT)
         except InvalidOperation as exc:
             raise RuntimeError("ACCOUNT_PRICE_USDT must be a valid number") from exc
-        if price <= 0:
-            raise RuntimeError("ACCOUNT_PRICE_USDT must be greater than zero")
+        if not price.is_finite() or price <= 0:
+            raise RuntimeError(
+                "ACCOUNT_PRICE_USDT must be a finite number greater than zero"
+            )
+        if self.CHANNEL_ID:
+            channel_id = self.CHANNEL_ID.strip()
+            if (
+                not channel_id.startswith("-100")
+                or not channel_id[1:].isdigit()
+                or len(channel_id) < 8
+            ):
+                raise RuntimeError(
+                    "CHANNEL_ID must be a Telegram supergroup/channel ID, "
+                    "for example -1001234567890"
+                )

@@ -18,7 +18,11 @@ def prepare_storage(database_path: str, sessions_path: str, backups_path: str) -
     target.parent.mkdir(parents=True, exist_ok=True)
 
     legacy = LEGACY_DATABASE_PATH.resolve()
-    if target == legacy or target.exists() or not legacy.exists():
+    if (
+        target == legacy
+        or (target.exists() and target.stat().st_size > 0)
+        or not legacy.exists()
+    ):
         return False
 
     source = sqlite3.connect(str(legacy))
