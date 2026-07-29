@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from telethon.errors import FloodWaitError
+
 from bot.database.db import Database
 from bot.handlers.user import _build_progress_text
 from bot.services.contest_monitor import ContestMonitorService, _parse_button_stats
@@ -287,26 +289,36 @@ class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(matching), 1)
 
     async def test_fallback_monitor_uses_numeric_channel_id_and_updates_count(self):
-        contest = await self.db.create_contest(42, "-100123", 10, 7, "active")
-        await self.db.set_contest_piarflow(contest.id, 30, "https://t.me/test/30")
+        contest1 = await self.db.create_contest(42, "-100123", 10, 7, "active")
+        contest2 = await self.db.create_contest(43, "-100123", 10, 8, "active")
+        await self.db.set_contest_piarflow(contest1.id, 30, "https://t.me/test/30")
+        await self.db.set_contest_piarflow(contest2.id, 31, "https://t.me/test/31")
 
-        button = SimpleNamespace(text="7 участников · 14")
-        row = SimpleNamespace(buttons=[button])
-        message = SimpleNamespace(
-            id=30,
-            text="",
-            message="",
-            reply_markup=SimpleNamespace(rows=[row]),
-        )
+        def make_message(msg_id, participant_number, invite_count):
+            button = SimpleNamespace(
+                text=f"{participant_number} участников · {invite_count}"
+            )
+            row = SimpleNamespace(buttons=[button])
+            return SimpleNamespace(
+                id=msg_id,
+                text="",
+                message="",
+                reply_markup=SimpleNamespace(rows=[row]),
+            )
 
         class FakeClient:
             def __init__(self):
                 self.channel_ref = None
+                self.calls = 0
 
             async def get_messages(self, channel_ref, ids):
+                self.calls += 1
                 self.channel_ref = channel_ref
                 self.ids = ids
-                return [message]
+                return [
+                    make_message(30, 7, 14),
+                    make_message(31, 8, 19),
+                ]
 
         client = FakeClient()
         monitor = ContestMonitorService(
@@ -314,10 +326,29 @@ class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         )
         await monitor.poll_active_contests(client)
 
-        updated = await self.db.get_contest(contest.id)
+        updated1 = await self.db.get_contest(contest1.id)
+        updated2 = await self.db.get_contest(contest2.id)
+        self.assertEqual(client.calls, 1)
         self.assertEqual(client.channel_ref, -100123)
-        self.assertEqual(client.ids, [30])
-        self.assertEqual(updated.invite_count, 14)
+        self.assertEqual(client.ids, [30, 31])
+        self.assertEqual(updated1.invite_count, 14)
+        self.assertEqual(updated2.invite_count, 19)
+
+    async def test_fallback_monitor_returns_telegram_flood_cooldown(self):
+        contest = await self.db.create_contest(42, "-100123", 10, 7, "active")
+        await self.db.set_contest_piarflow(contest.id, 30, "https://t.me/test/30")
+
+        class FloodedClient:
+            async def get_messages(self, channel_ref, ids):
+                raise FloodWaitError(None, 420)
+
+        monitor = ContestMonitorService(
+            self.db, issuer=None, config=SimpleNamespace()
+        )
+
+        cooldown = await monitor.poll_active_contests(FloodedClient())
+
+        self.assertEqual(cooldown, 425)
 
 
 class UserbotManagerTestCase(unittest.IsolatedAsyncioTestCase):
@@ -354,6 +385,7 @@ class UserbotManagerTestCase(unittest.IsolatedAsyncioTestCase):
             USERBOT_API_ID=1,
             USERBOT_API_HASH="hash",
             USERBOT_SESSION="session",
+            MONITOR_USERBOT_SESSION="",
             CHANNEL_ID="",
             CHANNEL_USERNAME="",
         )
@@ -373,6 +405,133 @@ class UserbotManagerTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(manager.is_connected)
             self.assertEqual(requested_entities, ["PiarFlowBot"])
             self.assertEqual(manager.client.flood_sleep_threshold, 300)
+            await manager.stop()
+
+    async def test_dedicated_monitor_client_is_used_for_channel_events(self):
+        clients = []
+
+        class FakeClient:
+            def __init__(self, session, *args, **kwargs):
+                self.session_name = session
+                self.connected = False
+                self.handlers = []
+                clients.append(self)
+
+            async def connect(self):
+                self.connected = True
+
+            def is_connected(self):
+                return self.connected
+
+            async def is_user_authorized(self):
+                return True
+
+            async def get_me(self):
+                user_id = 1 if self.session_name == "creator" else 2
+                return SimpleNamespace(id=user_id, username=f"user{user_id}")
+
+            async def get_entity(self, target):
+                return SimpleNamespace(id=100, username=target)
+
+            def on(self, event):
+                def decorator(handler):
+                    self.handlers.append(handler)
+                    return handler
+
+                return decorator
+
+            def remove_event_handler(self, handler):
+                if handler in self.handlers:
+                    self.handlers.remove(handler)
+
+            async def disconnect(self):
+                self.connected = False
+
+        config = SimpleNamespace(
+            USERBOT_API_ID=1,
+            USERBOT_API_HASH="hash",
+            USERBOT_SESSION="creator",
+            MONITOR_USERBOT_SESSION="monitor",
+            CHANNEL_ID="-100123",
+            CHANNEL_USERNAME="channel",
+        )
+
+        from unittest.mock import patch
+
+        with (
+            patch("bot.userbot.manager.StringSession", side_effect=lambda value: value),
+            patch("bot.userbot.manager.TelegramClient", FakeClient),
+        ):
+            manager = UserbotManager(config)
+            await manager.start(SimpleNamespace(poll_active_contests=None))
+            await asyncio.sleep(0)
+
+            self.assertTrue(manager.is_connected)
+            self.assertTrue(manager.has_dedicated_monitor)
+            self.assertEqual(manager.client.session_name, "creator")
+            self.assertEqual(manager.monitor_client.session_name, "monitor")
+            self.assertEqual(len(clients[0].handlers), 0)
+            self.assertEqual(len(clients[1].handlers), 2)
+            await manager.stop()
+
+    async def test_same_account_monitor_session_is_rejected(self):
+        class FakeClient:
+            def __init__(self, session, *args, **kwargs):
+                self.session_name = session
+                self.connected = False
+                self.handlers = []
+
+            async def connect(self):
+                self.connected = True
+
+            def is_connected(self):
+                return self.connected
+
+            async def is_user_authorized(self):
+                return True
+
+            async def get_me(self):
+                return SimpleNamespace(id=1, username="same")
+
+            async def get_entity(self, target):
+                return SimpleNamespace(id=100, username=target)
+
+            def on(self, event):
+                def decorator(handler):
+                    self.handlers.append(handler)
+                    return handler
+
+                return decorator
+
+            def remove_event_handler(self, handler):
+                if handler in self.handlers:
+                    self.handlers.remove(handler)
+
+            async def disconnect(self):
+                self.connected = False
+
+        config = SimpleNamespace(
+            USERBOT_API_ID=1,
+            USERBOT_API_HASH="hash",
+            USERBOT_SESSION="creator",
+            MONITOR_USERBOT_SESSION="same-account",
+            CHANNEL_ID="-100123",
+            CHANNEL_USERNAME="channel",
+        )
+
+        from unittest.mock import patch
+
+        with (
+            patch("bot.userbot.manager.StringSession", side_effect=lambda value: value),
+            patch("bot.userbot.manager.TelegramClient", FakeClient),
+        ):
+            manager = UserbotManager(config)
+            await manager.start(SimpleNamespace(poll_active_contests=None))
+            await asyncio.sleep(0)
+
+            self.assertFalse(manager.has_dedicated_monitor)
+            self.assertIs(manager.monitor_client, manager.client)
+            self.assertEqual(len(manager.client.handlers), 2)
             await manager.stop()
 
 
@@ -480,17 +639,22 @@ class PureFunctionTestCase(unittest.TestCase):
     def test_userbot_session_accepts_bothost_assignment_format(self):
         env = os.environ.copy()
         env["USERBOT_SESSION"] = '"USERBOT_SESSION=test_session_value="'
+        env["MONITOR_USERBOT_SESSION"] = (
+            "'MONITOR_USERBOT_SESSION=monitor_session_value='"
+        )
         output = subprocess.check_output(
             [
                 sys.executable,
                 "-c",
-                "from bot.config import Config; print(Config.USERBOT_SESSION)",
+                "from bot.config import Config; "
+                "print(Config.USERBOT_SESSION); "
+                "print(Config.MONITOR_USERBOT_SESSION)",
             ],
             cwd=Path(__file__).resolve().parent.parent,
             env=env,
             text=True,
-        ).strip()
-        self.assertEqual(output, "test_session_value=")
+        ).splitlines()
+        self.assertEqual(output, ["test_session_value=", "monitor_session_value="])
 
 
 if __name__ == "__main__":

@@ -25,11 +25,11 @@ def _admin_ids() -> list[int]:
     return result
 
 
-def _userbot_session() -> str:
-    value = os.getenv("USERBOT_SESSION", "").strip()
+def _session_value(name: str) -> str:
+    value = os.getenv(name, "").strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
         value = value[1:-1].strip()
-    if value.startswith("USERBOT_SESSION="):
+    if value.startswith(f"{name}="):
         value = value.split("=", 1)[1].strip()
     return value
 
@@ -65,7 +65,8 @@ class Config:
 
     USERBOT_API_ID: int = _env_int("USERBOT_API_ID", 0)
     USERBOT_API_HASH: str = os.getenv("USERBOT_API_HASH", "")
-    USERBOT_SESSION: str = _userbot_session()
+    USERBOT_SESSION: str = _session_value("USERBOT_SESSION")
+    MONITOR_USERBOT_SESSION: str = _session_value("MONITOR_USERBOT_SESSION")
 
     INVITE_THRESHOLD: int = _env_int("INVITE_THRESHOLD", 10, minimum=1)
     CHANNEL_ID: str = os.getenv("CHANNEL_ID", "")

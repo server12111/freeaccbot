@@ -1093,9 +1093,29 @@ async def handle_end_time(message: Message, config: Config, db: Database, state:
 async def cmd_auth(message: Message, config: Config, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
+    await state.clear()
+    await state.update_data(auth_target="creator")
     await state.set_state(AdminStates.auth_phone)
     await message.answer(
-        "📱 Авторизация userbot\n\nВведи номер телефона:\n<code>+79001234567</code>",
+        "📱 Авторизация userbot для создания конкурсов\n\n"
+        "Введи номер телефона:\n<code>+79001234567</code>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("auth_monitor"))
+async def cmd_auth_monitor(
+    message: Message, config: Config, state: FSMContext
+) -> None:
+    if not _is_admin(config, message.from_user.id):
+        return
+    await state.clear()
+    await state.update_data(auth_target="monitor")
+    await state.set_state(AdminStates.auth_phone)
+    await message.answer(
+        "👁 Авторизация отдельного userbot для проверки канала\n\n"
+        "Используй другой Telegram-аккаунт, подписанный на конкурсный канал.\n"
+        "Введи номер телефона:\n<code>+79001234567</code>",
         parse_mode="HTML",
     )
 
@@ -1171,22 +1191,45 @@ async def handle_auth_password(
 async def _finish_auth(
     message, config, db, state, manager, monitor, session_str: str
 ) -> None:
-    config.USERBOT_SESSION = session_str
+    data = await state.get_data()
+    auth_target = data.get("auth_target", "creator")
     manager._config = config
     manager._monitor = monitor
-    await manager._connect()
-    if not manager.is_connected:
-        raise RuntimeError(
-            "Сессия создана, но userbot не подключился. Повтори /auth."
-        )
+
+    if auth_target == "monitor":
+        config.MONITOR_USERBOT_SESSION = session_str
+        if not await manager.connect_monitor():
+            raise RuntimeError(
+                "Monitor-сессия не подключилась. Используй другой аккаунт "
+                "и повтори /auth_monitor."
+            )
+        variable_name = "MONITOR_USERBOT_SESSION"
+        title = "Monitor-userbot авторизован и проверяет канал!"
+        log_action = "monitor_userbot_authorized"
+    else:
+        config.USERBOT_SESSION = session_str
+        await manager._connect()
+        if not manager.is_connected:
+            raise RuntimeError(
+                "Сессия создана, но userbot не подключился. Повтори /auth."
+            )
+        variable_name = "USERBOT_SESSION"
+        title = "Userbot для создания конкурсов авторизован и запущен!"
+        log_action = "userbot_authorized"
+
+    await db.add_log(
+        log_action,
+        f"admin={message.from_user.id}",
+        message.from_user.id,
+    )
     await state.clear()
-    await db.add_log("userbot_authorized", f"admin={message.from_user.id}", message.from_user.id)
     await message.answer(
-        f"✅ Userbot авторизован и запущен!\n\n"
-        f"Сохрани в .env:\n<code>USERBOT_SESSION={session_str}</code>",
+        f"✅ {title}\n\n"
+        f"Сохрани в переменных окружения:\n"
+        f"<code>{variable_name}={session_str}</code>",
         parse_mode="HTML",
     )
-    if await db.get_pending_contests():
+    if auth_target == "creator" and await db.get_pending_contests():
         await message.answer(
             "⏳ В очереди остались конкурсы. Запусти их через расписание "
             "после сохранения USERBOT_SESSION и перезапуска сервера."

@@ -2,6 +2,8 @@ import re
 import logging
 from typing import Optional, TYPE_CHECKING
 
+from telethon.errors import FloodWaitError
+
 if TYPE_CHECKING:
     from bot.services.account_issuer import AccountIssuerService
 
@@ -103,28 +105,54 @@ class ContestMonitorService:
                 contest.id, participant_number, contest.owner_tg_id, invite_count,
             )
 
-    async def poll_active_contests(self, client) -> None:
+    async def poll_active_contests(self, client) -> int:
+        """Poll active posts in channel-sized batches.
+
+        Returns a Telegram cooldown in seconds when a long FloodWait is raised,
+        otherwise zero.
+        """
         if client is None:
-            return
+            return 0
         try:
             contests = await self._db.get_active_contests()
         except Exception as exc:
             logger.error("poll_active_contests: failed to load contests: %s", exc)
-            return
+            return 0
+
+        by_channel: dict[int | str, list] = {}
         for contest in contests:
             if not contest.piarflow_msg_id or not contest.channel_id:
                 continue
+            channel = contest.channel_id.strip()
+            channel_ref = int(channel) if channel.lstrip("-").isdigit() else channel
+            by_channel.setdefault(channel_ref, []).append(contest)
+
+        for channel_ref, channel_contests in by_channel.items():
             try:
-                channel = contest.channel_id.strip()
-                channel_ref = (
-                    int(channel) if channel.lstrip("-").isdigit() else channel
-                )
+                message_ids = [
+                    contest.piarflow_msg_id for contest in channel_contests
+                ]
                 msgs = await client.get_messages(
-                    channel_ref, ids=[contest.piarflow_msg_id]
+                    channel_ref,
+                    ids=message_ids,
                 )
-                if msgs and msgs[0]:
-                    await self.process_update(msgs[0])
+                for message in msgs or []:
+                    if message:
+                        await self.process_update(message)
+            except FloodWaitError as exc:
+                cooldown = int(exc.seconds) + 5
+                logger.warning(
+                    "Fallback monitor received FloodWait (%ss); "
+                    "next poll delayed for %ss",
+                    exc.seconds,
+                    cooldown,
+                )
+                return cooldown
             except Exception as exc:
                 logger.warning(
-                    "Fallback poll failed for contest #%d: %s", contest.id, exc
+                    "Fallback poll failed for channel %s (%d contests): %s",
+                    channel_ref,
+                    len(channel_contests),
+                    exc,
                 )
+        return 0

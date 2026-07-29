@@ -21,9 +21,14 @@ class UserbotManager:
     def __init__(self, config) -> None:
         self._config = config
         self._client: Optional[TelegramClient] = None
+        self._monitor_client: Optional[TelegramClient] = None
+        self._primary_user_id: Optional[int] = None
         self._monitor: Optional["ContestMonitorService"] = None
         self._polling_task: Optional[asyncio.Task] = None
         self._entity_warmup_task: Optional[asyncio.Task] = None
+        self._monitor_warmup_task: Optional[asyncio.Task] = None
+        self._monitor_event_client: Optional[TelegramClient] = None
+        self._monitor_event_handlers: list = []
         self._creation_lock = asyncio.Lock()
         self._auth_client: Optional[TelegramClient] = None
         self._auth_phone: Optional[str] = None
@@ -36,6 +41,21 @@ class UserbotManager:
     def is_connected(self) -> bool:
         return self._client is not None and self._client.is_connected()
 
+    @property
+    def monitor_client(self) -> Optional[TelegramClient]:
+        if self._monitor_client is not None and self._monitor_client.is_connected():
+            return self._monitor_client
+        if self.is_connected:
+            return self._client
+        return None
+
+    @property
+    def has_dedicated_monitor(self) -> bool:
+        return (
+            self._monitor_client is not None
+            and self._monitor_client.is_connected()
+        )
+
     # ── Lifecycle ──────────────────────────────────────────────────────────
 
     async def start(self, monitor: "ContestMonitorService") -> None:
@@ -43,26 +63,37 @@ class UserbotManager:
         if not self._config.USERBOT_API_ID or not self._config.USERBOT_API_HASH:
             logger.warning("Userbot API credentials not set — userbot disabled")
             return
-        if not self._config.USERBOT_SESSION:
+        if self._config.USERBOT_SESSION:
+            await self._connect(refresh_monitoring=False)
+        else:
             logger.warning(
                 "USERBOT_SESSION is empty — userbot not connected. "
                 "Use /auth in the bot to authorize."
             )
-            return
-        await self._connect()
 
-    async def _connect(self) -> None:
+        if getattr(self._config, "MONITOR_USERBOT_SESSION", ""):
+            try:
+                await self.connect_monitor(refresh_monitoring=False)
+            except Exception as exc:
+                logger.warning(
+                    "Dedicated monitor userbot failed to start: %s — "
+                    "using the primary userbot",
+                    exc,
+                )
+        else:
+            logger.info(
+                "MONITOR_USERBOT_SESSION is empty — channel monitoring "
+                "uses the primary userbot"
+            )
+        await self._refresh_monitoring()
+
+    async def _connect(self, *, refresh_monitoring: bool = True) -> bool:
+        if refresh_monitoring:
+            await self._stop_monitoring()
         if self._auth_client and self._auth_client.is_connected():
             await self._auth_client.disconnect()
         self._auth_client = None
         self._auth_phone = None
-        if self._polling_task:
-            self._polling_task.cancel()
-            try:
-                await self._polling_task
-            except asyncio.CancelledError:
-                pass
-            self._polling_task = None
         if self._entity_warmup_task:
             self._entity_warmup_task.cancel()
             try:
@@ -72,6 +103,9 @@ class UserbotManager:
             self._entity_warmup_task = None
         if self._client and self._client.is_connected():
             await self._client.disconnect()
+        self._client = None
+        self._primary_user_id = None
+        self.__dict__.pop("_pf_entity", None)
         try:
             session = StringSession(self._config.USERBOT_SESSION)
         except ValueError as exc:
@@ -97,47 +131,188 @@ class UserbotManager:
             logger.warning("Userbot session is invalid — run /auth again")
             await self._client.disconnect()
             self._client = None
-            return
+            if refresh_monitoring:
+                await self._refresh_monitoring()
+            return False
         me = await self._client.get_me()
+        self._primary_user_id = me.id
         logger.info(
-            "Userbot connected: id=%s username=%s",
+            "Creator userbot connected: id=%s username=%s",
             me.id,
             me.username or "<none>",
         )
-        self._attach_events()
-        self._polling_task = asyncio.create_task(self._fallback_poll_loop())
         # Never call get_dialogs() here: accounts with many chats may need
         # dozens of GetDialogs requests and quickly receive FloodWait. Resolve
         # only the two peers this service actually needs.
-        self._entity_warmup_task = asyncio.create_task(self._warm_required_entities())
+        self._entity_warmup_task = asyncio.create_task(
+            self._warm_primary_entities()
+        )
+        if refresh_monitoring:
+            await self._refresh_monitoring()
+        return True
 
-    async def _warm_required_entities(self) -> None:
+    async def connect_monitor(self, *, refresh_monitoring: bool = True) -> bool:
+        if refresh_monitoring:
+            await self._stop_monitoring()
+        if self._auth_client and self._auth_client.is_connected():
+            await self._auth_client.disconnect()
+        self._auth_client = None
+        self._auth_phone = None
+        if self._monitor_warmup_task:
+            self._monitor_warmup_task.cancel()
+            try:
+                await self._monitor_warmup_task
+            except asyncio.CancelledError:
+                pass
+            self._monitor_warmup_task = None
+        if self._monitor_client and self._monitor_client.is_connected():
+            await self._monitor_client.disconnect()
+        self._monitor_client = None
+
+        session_string = getattr(
+            self._config, "MONITOR_USERBOT_SESSION", ""
+        )
+        if not session_string:
+            if refresh_monitoring:
+                await self._refresh_monitoring()
+            return False
+        try:
+            session = StringSession(session_string)
+        except ValueError:
+            logger.error(
+                "MONITOR_USERBOT_SESSION has an invalid format. Set only "
+                "the session string, without quotes or variable-name prefix."
+            )
+            if refresh_monitoring:
+                await self._refresh_monitoring()
+            return False
+
+        client = TelegramClient(
+            session,
+            self._config.USERBOT_API_ID,
+            self._config.USERBOT_API_HASH,
+            device_model="Samsung Galaxy S23 Monitor",
+            system_version="Android 13",
+            app_version="10.14.1",
+            flood_sleep_threshold=300,
+        )
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                logger.warning(
+                    "Monitor userbot session is invalid — run /auth_monitor again"
+                )
+                await client.disconnect()
+                if refresh_monitoring:
+                    await self._refresh_monitoring()
+                return False
+            me = await client.get_me()
+            if self._primary_user_id is not None and me.id == self._primary_user_id:
+                logger.warning(
+                    "Monitor session belongs to the creator account (%s); "
+                    "use another Telegram account",
+                    me.id,
+                )
+                await client.disconnect()
+                if refresh_monitoring:
+                    await self._refresh_monitoring()
+                return False
+
+            self._monitor_client = client
+            logger.info(
+                "Monitor userbot connected: id=%s username=%s",
+                me.id,
+                me.username or "<none>",
+            )
+            self._monitor_warmup_task = asyncio.create_task(
+                self._warm_monitor_entity()
+            )
+            if refresh_monitoring:
+                await self._refresh_monitoring()
+            return True
+        except asyncio.CancelledError:
+            if client.is_connected():
+                await client.disconnect()
+            raise
+        except Exception:
+            if client.is_connected():
+                await client.disconnect()
+            if refresh_monitoring:
+                await self._refresh_monitoring()
+            raise
+
+    async def _warm_primary_entities(self) -> None:
         targets = [PIARFLOW_BOT]
         channel_username = (
             getattr(self._config, "CHANNEL_USERNAME", "") or ""
         ).strip().lstrip("@")
         if channel_username:
             targets.append(channel_username)
+        await self._warm_entities(
+            self._client,
+            targets,
+            cache_piarflow=True,
+            role="creator",
+        )
 
+    async def _warm_monitor_entity(self) -> None:
+        channel_username = (
+            getattr(self._config, "CHANNEL_USERNAME", "") or ""
+        ).strip().lstrip("@")
+        if not channel_username:
+            logger.warning(
+                "CHANNEL_USERNAME is empty — the monitor account cannot "
+                "pre-load the channel entity"
+            )
+            return
+        await self._warm_entities(
+            self._monitor_client,
+            [channel_username],
+            cache_piarflow=False,
+            role="monitor",
+        )
+
+    async def _warm_entities(
+        self,
+        client: TelegramClient,
+        targets: list[str],
+        *,
+        cache_piarflow: bool,
+        role: str,
+    ) -> None:
         for target in targets:
             try:
-                entity = await self._client.get_entity(target)
-                if target == PIARFLOW_BOT:
+                entity = await client.get_entity(target)
+                if cache_piarflow and target == PIARFLOW_BOT:
                     self._pf_entity = entity
-                logger.info("Required Telegram entity cached: %s", target)
+                logger.info("%s Telegram entity cached: %s", role, target)
             except asyncio.CancelledError:
                 raise
             except FloodWaitError as exc:
                 logger.warning(
-                    "Entity cache warm-up paused by Telegram FloodWait (%ss); "
+                    "%s entity cache warm-up paused by Telegram FloodWait (%ss); "
                     "startup remains active",
+                    role,
                     exc.seconds,
                 )
                 return
             except Exception as exc:
-                logger.warning("Cannot pre-load Telegram entity %s: %s", target, exc)
+                logger.warning(
+                    "Cannot pre-load %s Telegram entity %s: %s",
+                    role,
+                    target,
+                    exc,
+                )
 
     async def stop(self) -> None:
+        await self._stop_monitoring()
+        if self._monitor_warmup_task:
+            self._monitor_warmup_task.cancel()
+            try:
+                await self._monitor_warmup_task
+            except asyncio.CancelledError:
+                pass
+            self._monitor_warmup_task = None
         if self._entity_warmup_task:
             self._entity_warmup_task.cancel()
             try:
@@ -145,6 +320,20 @@ class UserbotManager:
             except asyncio.CancelledError:
                 pass
             self._entity_warmup_task = None
+        if self._monitor_client and self._monitor_client.is_connected():
+            await self._monitor_client.disconnect()
+        self._monitor_client = None
+        if self._client and self._client.is_connected():
+            await self._client.disconnect()
+        self._client = None
+        self._primary_user_id = None
+        if self._auth_client and self._auth_client.is_connected():
+            await self._auth_client.disconnect()
+        self._auth_client = None
+        self._auth_phone = None
+        logger.info("Userbot disconnected")
+
+    async def _stop_monitoring(self) -> None:
         if self._polling_task:
             self._polling_task.cancel()
             try:
@@ -152,16 +341,22 @@ class UserbotManager:
             except asyncio.CancelledError:
                 pass
             self._polling_task = None
-        if self._client and self._client.is_connected():
-            await self._client.disconnect()
-        self._client = None
-        if self._auth_client and self._auth_client.is_connected():
-            await self._auth_client.disconnect()
-        self._auth_client = None
-        self._auth_phone = None
-        logger.info("Userbot disconnected")
+        if self._monitor_event_client:
+            for handler in self._monitor_event_handlers:
+                self._monitor_event_client.remove_event_handler(handler)
+        self._monitor_event_client = None
+        self._monitor_event_handlers = []
 
-    def _attach_events(self) -> None:
+    async def _refresh_monitoring(self) -> None:
+        await self._stop_monitoring()
+        client = self.monitor_client
+        if client is None:
+            logger.warning("No connected userbot available for channel monitoring")
+            return
+        self._attach_events(client)
+        self._polling_task = asyncio.create_task(self._fallback_poll_loop(client))
+
+    def _attach_events(self, client: TelegramClient) -> None:
         channel_str = self._config.CHANNEL_ID
         if not channel_str:
             logger.warning("CHANNEL_ID not set — channel monitoring disabled")
@@ -170,7 +365,7 @@ class UserbotManager:
         channel_id = int(channel_str)
         logger.info("Attaching channel event handlers for %s", channel_id)
 
-        @self._client.on(events.MessageEdited())
+        @client.on(events.MessageEdited())
         async def on_edited(event):
             if event.chat_id != channel_id:
                 return
@@ -179,7 +374,7 @@ class UserbotManager:
             except Exception as exc:
                 logger.exception("Error processing channel update: %s", exc)
 
-        @self._client.on(events.NewMessage())
+        @client.on(events.NewMessage())
         async def on_new(event):
             if event.chat_id != channel_id:
                 return
@@ -188,18 +383,24 @@ class UserbotManager:
             except Exception as exc:
                 logger.exception("Error processing new channel message: %s", exc)
 
-        logger.info("Channel monitoring active for %s", channel_id)
+        self._monitor_event_client = client
+        self._monitor_event_handlers = [on_edited, on_new]
+        role = "dedicated monitor" if client is self._monitor_client else "creator fallback"
+        logger.info("Channel monitoring active for %s via %s", channel_id, role)
 
-    async def _fallback_poll_loop(self) -> None:
+    async def _fallback_poll_loop(self, client: TelegramClient) -> None:
         await asyncio.sleep(60)
         while True:
+            delay = 60
             try:
-                await self._monitor.poll_active_contests(self._client)
+                cooldown = await self._monitor.poll_active_contests(client)
+                if cooldown:
+                    delay = max(delay, int(cooldown))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 logger.exception("Fallback poll error: %s", exc)
-            await asyncio.sleep(60)
+            await asyncio.sleep(delay)
 
     # ── PiarFlowBot helpers ────────────────────────────────────────────────
 
