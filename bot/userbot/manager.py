@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Optional
 
 from telethon import TelegramClient, events
@@ -22,6 +23,8 @@ class UserbotManager:
         self._monitor: Optional["ContestMonitorService"] = None
         self._polling_task: Optional[asyncio.Task] = None
         self._creation_lock = asyncio.Lock()
+        self._auth_client: Optional[TelegramClient] = None
+        self._auth_phone: Optional[str] = None
 
     @property
     def client(self) -> Optional[TelegramClient]:
@@ -47,6 +50,19 @@ class UserbotManager:
         await self._connect()
 
     async def _connect(self) -> None:
+        if self._auth_client and self._auth_client.is_connected():
+            await self._auth_client.disconnect()
+        self._auth_client = None
+        self._auth_phone = None
+        if self._polling_task:
+            self._polling_task.cancel()
+            try:
+                await self._polling_task
+            except asyncio.CancelledError:
+                pass
+            self._polling_task = None
+        if self._client and self._client.is_connected():
+            await self._client.disconnect()
         session = StringSession(self._config.USERBOT_SESSION)
         self._client = TelegramClient(
             session,
@@ -63,7 +79,11 @@ class UserbotManager:
             self._client = None
             return
         me = await self._client.get_me()
-        logger.info("Userbot connected: %s", me)
+        logger.info(
+            "Userbot connected: id=%s username=%s",
+            me.id,
+            me.username or "<none>",
+        )
         # Populate entity cache so get_messages() works for any subscribed channel
         try:
             await self._client.get_dialogs()
@@ -76,8 +96,18 @@ class UserbotManager:
     async def stop(self) -> None:
         if self._polling_task:
             self._polling_task.cancel()
+            try:
+                await self._polling_task
+            except asyncio.CancelledError:
+                pass
+            self._polling_task = None
         if self._client and self._client.is_connected():
             await self._client.disconnect()
+        self._client = None
+        if self._auth_client and self._auth_client.is_connected():
+            await self._auth_client.disconnect()
+        self._auth_client = None
+        self._auth_phone = None
         logger.info("Userbot disconnected")
 
     def _attach_events(self) -> None:
@@ -371,6 +401,8 @@ class UserbotManager:
         async def wait(f, h, t=8):
             return await self._pf_wait(f, h, t)
 
+        btn_needle = f"{participant_number} участник"
+
         # ── 1: /start ──────────────────────────────────────────────────────
         f, h = listen()
         await c.send_message(PIARFLOW_BOT, "/start")
@@ -586,6 +618,12 @@ class UserbotManager:
 
             msgs = await account_client.get_messages(777000, limit=5)
             for msg in msgs:
+                msg_date = getattr(msg, "date", None)
+                if msg_date:
+                    if msg_date.tzinfo is None:
+                        msg_date = msg_date.replace(tzinfo=timezone.utc)
+                    if datetime.now(timezone.utc) - msg_date > timedelta(minutes=10):
+                        continue
                 text = getattr(msg, "message", "") or ""
                 m = re.search(r"\b(\d{5,6})\b", text)
                 if m:
@@ -605,26 +643,30 @@ class UserbotManager:
     # ── Auth helpers ───────────────────────────────────────────────────────
 
     async def send_code(self, phone: str) -> None:
-        if self._client is None:
-            session = StringSession("")
-            self._client = TelegramClient(
-                session,
-                self._config.USERBOT_API_ID,
-                self._config.USERBOT_API_HASH,
-            )
-        await self._client.connect()
-        await self._client.send_code_request(phone)
-        self._phone = phone
+        if self._auth_client and self._auth_client.is_connected():
+            await self._auth_client.disconnect()
+        self._auth_client = TelegramClient(
+            StringSession(""),
+            self._config.USERBOT_API_ID,
+            self._config.USERBOT_API_HASH,
+        )
+        await self._auth_client.connect()
+        await self._auth_client.send_code_request(phone)
+        self._auth_phone = phone
 
     async def sign_in(self, code: str) -> str:
-        await self._client.sign_in(self._phone, code)
-        return self._client.session.save()
+        if not self._auth_client or not self._auth_phone:
+            raise RuntimeError("Authorization session has expired")
+        await self._auth_client.sign_in(self._auth_phone, code)
+        return self._auth_client.session.save()
 
     async def sign_in_2fa(self, password: str) -> str:
-        await self._client.sign_in(password=password)
-        return self._client.session.save()
+        if not self._auth_client:
+            raise RuntimeError("Authorization session has expired")
+        await self._auth_client.sign_in(password=password)
+        return self._auth_client.session.save()
 
     def get_session_string(self) -> str:
-        if self._client:
-            return self._client.session.save()
+        if self._auth_client:
+            return self._auth_client.session.save()
         return ""

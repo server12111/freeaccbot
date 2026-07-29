@@ -1,54 +1,28 @@
+import asyncio
+import logging
+import os
+import signal
 import sys
-sys.stderr = sys.stdout
-print("=== [1] sys ok ===", flush=True)
 
-import asyncio, logging, os, signal
-print("=== [2] stdlib ok ===", flush=True)
+for stream in (sys.stdout, sys.stderr):
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure:
+        reconfigure(encoding="utf-8", errors="backslashreplace")
 
-try:
-    from aiogram import Bot, Dispatcher
-    from aiogram.client.default import DefaultBotProperties
-    from aiogram.enums import ParseMode
-    from aiogram.types import ErrorEvent
-    print("=== [3] aiogram ok ===", flush=True)
-except Exception as e:
-    print(f"=== [3] aiogram FAIL: {e} ===", flush=True)
-    raise
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.types import ErrorEvent
 
-try:
-    from bot.config import Config
-    print("=== [4] config ok ===", flush=True)
-except Exception as e:
-    print(f"=== [4] config FAIL: {e} ===", flush=True)
-    raise
-
-try:
-    from bot.database.db import Database
-    print("=== [5] db ok ===", flush=True)
-except Exception as e:
-    print(f"=== [5] db FAIL: {e} ===", flush=True)
-    raise
-
-try:
-    from bot.handlers import setup_routers
-    from bot.middlewares.user import UserMiddleware
-    from bot.middlewares.subscription import SubscriptionMiddleware
-    print("=== [6] handlers/middlewares ok ===", flush=True)
-except Exception as e:
-    print(f"=== [6] handlers/middlewares FAIL: {e} ===", flush=True)
-    raise
-
-try:
-    from bot.userbot.manager import UserbotManager
-    from bot.services.account_issuer import AccountIssuerService
-    from bot.services.contest_monitor import ContestMonitorService
-    from bot.services.contest_scheduler import ContestSchedulerService
-    print("=== [7] services ok ===", flush=True)
-except Exception as e:
-    print(f"=== [7] services FAIL: {e} ===", flush=True)
-    raise
-
-print("=== [8] all imports done ===", flush=True)
+from bot.config import Config
+from bot.database.db import Database
+from bot.handlers import setup_routers
+from bot.middlewares.user import UserMiddleware
+from bot.middlewares.subscription import SubscriptionMiddleware
+from bot.userbot.manager import UserbotManager
+from bot.services.account_issuer import AccountIssuerService
+from bot.services.contest_monitor import ContestMonitorService
+from bot.services.contest_scheduler import ContestSchedulerService
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +35,7 @@ async def main() -> None:
     )
 
     config = Config()
-
-    if not config.BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is not set in .env")
+    config.validate()
 
     os.makedirs(os.path.dirname(config.DATABASE_PATH) or ".", exist_ok=True)
     os.makedirs(config.SESSIONS_PATH, exist_ok=True)
@@ -89,6 +61,7 @@ async def main() -> None:
     dp["manager"] = userbot
     dp["issuer"] = issuer
     dp["monitor"] = monitor
+    dp["scheduler"] = scheduler
 
     dp.update.middleware(UserMiddleware())
     dp.update.middleware(SubscriptionMiddleware())
@@ -97,7 +70,13 @@ async def main() -> None:
     # Global error handler — logs every unhandled exception and answers pending callbacks
     @dp.error()
     async def _error_handler(event: ErrorEvent) -> bool:
-        logger.error("Unhandled error in update %s: %s", event.update, event.exception, exc_info=True)
+        exc = event.exception
+        logger.error(
+            "Unhandled error in update %s: %s",
+            event.update,
+            exc,
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
         cbq = getattr(event.update, "callback_query", None)
         if cbq:
             try:
@@ -110,8 +89,10 @@ async def main() -> None:
         await asyncio.wait_for(userbot.start(monitor), timeout=30)
     except asyncio.TimeoutError:
         logger.warning("Userbot connection timed out — bot starts without userbot")
+        await userbot.stop()
     except Exception as exc:
         logger.warning("Userbot failed to start: %s — bot starts without userbot", exc)
+        await userbot.stop()
     scheduler.start()
     logger.info("Bot starting — admins: %s", config.ADMIN_IDS)
 
@@ -131,11 +112,14 @@ async def main() -> None:
             pass  # Windows doesn't support add_signal_handler
 
     try:
+        # Ensure long polling is active without discarding messages that arrived
+        # while the bot was briefly offline.
+        await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     except asyncio.CancelledError:
         logger.info("Polling cancelled, shutting down...")
     finally:
-        scheduler.stop()
+        await scheduler.stop()
         await userbot.stop()
         await db.close()
         await bot.session.close()

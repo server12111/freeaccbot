@@ -14,7 +14,13 @@ _SUBSCRIBED_STATUSES = {"member", "administrator", "creator", "restricted"}
 
 # Callbacks/commands that bypass the subscription check
 _BYPASS_CALLBACKS = {"check_subscription", "cancel_payment"}
+_BYPASS_CALLBACK_PREFIXES = ("check_payment:", "get_code:")
 _BYPASS_COMMANDS = {"/start"}
+
+
+def _chat_ref(value: str):
+    value = value.strip()
+    return int(value) if value.lstrip("-").isdigit() else value
 
 
 class SubscriptionMiddleware(BaseMiddleware):
@@ -53,7 +59,10 @@ class SubscriptionMiddleware(BaseMiddleware):
 
         # Bypass specific callbacks
         if isinstance(event, CallbackQuery) and event.data:
-            if event.data in _BYPASS_CALLBACKS or event.data.startswith("check_subscription"):
+            if (
+                event.data in _BYPASS_CALLBACKS
+                or event.data.startswith(_BYPASS_CALLBACK_PREFIXES)
+            ):
                 return await handler(event, data)
 
         # Check if subscription enforcement is enabled
@@ -78,7 +87,7 @@ class SubscriptionMiddleware(BaseMiddleware):
                 if bot is None and isinstance(event, Message):
                     bot = event.bot
 
-                member = await bot.get_chat_member(int(channel_id), from_user.id)
+                member = await bot.get_chat_member(_chat_ref(channel_id), from_user.id)
                 is_sub = member.status in _SUBSCRIBED_STATUSES
             except Exception as exc:
                 logger.warning("Subscription check failed for %s: %s", from_user.id, exc)
@@ -101,9 +110,21 @@ class SubscriptionMiddleware(BaseMiddleware):
             if isinstance(event, CallbackQuery):
                 await event.answer()
                 if event.message:
-                    await event.message.edit_text(text, parse_mode="HTML", reply_markup=subscription_wall_kb(channel_id))
+                    await event.message.edit_text(
+                        text,
+                        parse_mode="HTML",
+                        reply_markup=subscription_wall_kb(
+                            channel_id, config.CHANNEL_USERNAME
+                        ),
+                    )
             elif isinstance(event, Message):
-                await event.answer(text, parse_mode="HTML", reply_markup=subscription_wall_kb(channel_id))
+                await event.answer(
+                    text,
+                    parse_mode="HTML",
+                    reply_markup=subscription_wall_kb(
+                        channel_id, config.CHANNEL_USERNAME
+                    ),
+                )
         except Exception:
             pass
         return None

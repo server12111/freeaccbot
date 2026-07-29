@@ -13,7 +13,11 @@ def _parse_button_stats(button_text: str) -> Optional[tuple[int, int]]:
     Parse "N участник · M" (or N участник•M) from a PiarFlowBot channel button.
     Returns (participant_number, invite_count) or None.
     """
-    m = re.search(r"(\d+)\s*участни[к]?[^•·\d]*[•·]\s*(\d+)", button_text, re.IGNORECASE)
+    m = re.search(
+        r"(\d+)\s*участник(?:а|ов)?[^•·\d]*[•·]\s*(\d+)",
+        button_text,
+        re.IGNORECASE,
+    )
     if m:
         return int(m.group(1)), int(m.group(2))
     m = re.search(r"(\d+)\s*[•·]\s*(\d+)", button_text)
@@ -93,7 +97,7 @@ class ContestMonitorService:
                 await self._db.set_contest_piarflow(contest.id, message.id, contest.piarflow_link)
                 contest = await self._db.get_contest(contest.id)
 
-            updated = await self._db.update_contest_invite_count(contest.id, invite_count)
+            await self._db.update_contest_invite_count(contest.id, invite_count)
             logger.info(
                 "Contest #%d (participant %d, user %d): invites %d",
                 contest.id, participant_number, contest.owner_tg_id, invite_count,
@@ -111,8 +115,12 @@ class ContestMonitorService:
             if not contest.piarflow_msg_id or not contest.channel_id:
                 continue
             try:
+                channel = contest.channel_id.strip()
+                channel_ref = (
+                    int(channel) if channel.lstrip("-").isdigit() else channel
+                )
                 msgs = await client.get_messages(
-                    contest.channel_id, ids=[contest.piarflow_msg_id]
+                    channel_ref, ids=[contest.piarflow_msg_id]
                 )
                 if msgs and msgs[0]:
                     await self.process_update(msgs[0])

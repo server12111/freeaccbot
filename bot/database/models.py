@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS issued_accounts (
     user_tg_id      INTEGER NOT NULL,
     user_username   TEXT,
     contest_id      INTEGER REFERENCES contests(id),
+    reward_slot     INTEGER,
+    delivered       INTEGER NOT NULL DEFAULT 0,
     issued_at       DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -83,6 +85,8 @@ CREATE TABLE IF NOT EXISTS promo_codes (
     code        TEXT NOT NULL UNIQUE,
     status      TEXT NOT NULL DEFAULT 'free',
     issued_to   INTEGER,
+    contest_id  INTEGER REFERENCES contests(id),
+    delivered   INTEGER NOT NULL DEFAULT 0,
     added_by    INTEGER,
     added_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
     issued_at   DATETIME
@@ -99,7 +103,7 @@ CREATE TABLE IF NOT EXISTS ads_items (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     type       TEXT NOT NULL,
     name       TEXT NOT NULL,
-    url        TEXT NOT NULL,
+    text       TEXT NOT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -115,6 +119,21 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
     ('promo_low_stock_alert', '5'),
     ('account_low_stock_alert', '3'),
     ('reviews_channel_id', '');
+"""
+
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_accounts_pool_status
+    ON accounts_pool(status, id);
+CREATE INDEX IF NOT EXISTS idx_contests_status
+    ON contests(status, id);
+CREATE INDEX IF NOT EXISTS idx_contests_owner_status
+    ON contests(owner_tg_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_contest_reward_account_slot
+    ON issued_accounts(contest_id, reward_slot)
+    WHERE contest_id IS NOT NULL AND reward_slot IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_contest_reward_promo
+    ON promo_codes(contest_id)
+    WHERE contest_id IS NOT NULL;
 """
 
 
@@ -164,6 +183,8 @@ class IssuedAccount:
     user_username: Optional[str]
     contest_id: Optional[int]
     issued_at: str
+    reward_slot: Optional[int] = None
+    delivered: int = 0
 
 
 @dataclass
@@ -196,6 +217,8 @@ class PromoCode:
     added_by: Optional[int]
     added_at: str
     issued_at: Optional[str]
+    contest_id: Optional[int] = None
+    delivered: int = 0
 
 
 @dataclass

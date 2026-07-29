@@ -1,9 +1,11 @@
+import asyncio
 import logging
 import aiosqlite
+from contextlib import asynccontextmanager
 from typing import Optional
 from .models import (
-    SCHEMA, User, AccountPool, Contest, IssuedAccount,
-    Purchase, Referral, PromoCode, ReferralReward, AdsItem,
+    SCHEMA, INDEXES, User, AccountPool, Contest, IssuedAccount,
+    Purchase, Referral, PromoCode, AdsItem,
 )
 
 logger = logging.getLogger(__name__)
@@ -13,12 +15,19 @@ class Database:
     def __init__(self, path: str) -> None:
         self._path = path
         self._conn: Optional[aiosqlite.Connection] = None
+        self._account_lock = asyncio.Lock()
+        self._contest_lock = asyncio.Lock()
 
     async def init(self) -> None:
         self._conn = await aiosqlite.connect(self._path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA foreign_keys = ON")
         await self._conn.execute("PRAGMA journal_mode = WAL")
+        await self._conn.execute("PRAGMA busy_timeout = 5000")
+        # Older installations used a mandatory `url` column in ads_items.
+        # Upgrade that table before applying the current schema so clean and
+        # existing databases have the same shape.
+        await self._migrate_ads_items()
         await self._conn.executescript(SCHEMA)
         await self._conn.commit()
         for migration in (
@@ -27,8 +36,10 @@ class Database:
             "ALTER TABLE contests ADD COLUMN milestone_20 INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE contests ADD COLUMN milestone_30 INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE contests ADD COLUMN invite_count_offset INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE ads_items ADD COLUMN text TEXT NOT NULL DEFAULT ''",
-            "UPDATE ads_items SET text = url WHERE text = ''",
+            "ALTER TABLE issued_accounts ADD COLUMN reward_slot INTEGER",
+            "ALTER TABLE issued_accounts ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE promo_codes ADD COLUMN contest_id INTEGER REFERENCES contests(id)",
+            "ALTER TABLE promo_codes ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 await self._conn.execute(migration)
@@ -36,10 +47,100 @@ class Database:
             except Exception as exc:
                 if "duplicate column name" not in str(exc).lower():
                     logger.warning("Migration skipped (%s): %s", migration[:60], exc)
+        await self._conn.executescript(INDEXES)
+        duplicate_cleanup = await self._conn.execute(
+            """UPDATE accounts_pool AS candidate
+               SET status = 'duplicate'
+               WHERE candidate.status = 'free'
+                 AND EXISTS (
+                     SELECT 1 FROM accounts_pool AS other
+                      WHERE TRIM(
+                                CASE
+                                    WHEN INSTR(other.data, ':') > 0
+                                    THEN SUBSTR(other.data, 1, INSTR(other.data, ':') - 1)
+                                    ELSE other.data
+                                END
+                            ) = TRIM(
+                                CASE
+                                    WHEN INSTR(candidate.data, ':') > 0
+                                    THEN SUBSTR(candidate.data, 1, INSTR(candidate.data, ':') - 1)
+                                    ELSE candidate.data
+                                END
+                            )
+                       AND other.id != candidate.id
+                       AND (
+                           other.status = 'issued'
+                           OR (other.status = 'free' AND other.id < candidate.id)
+                       )
+                 )"""
+        )
+        if duplicate_cleanup.rowcount:
+            logger.warning(
+                "Disabled %d duplicate account pool entries",
+                duplicate_cleanup.rowcount,
+            )
+        await self._conn.commit()
+
+    async def _migrate_ads_items(self) -> None:
+        async with self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ads_items'"
+        ) as cur:
+            exists = await cur.fetchone()
+        if not exists:
+            return
+
+        async with self._conn.execute("PRAGMA table_info(ads_items)") as cur:
+            columns = {row[1] for row in await cur.fetchall()}
+        if "url" not in columns:
+            return
+
+        text_expr = (
+            "CASE WHEN COALESCE(text, '') = '' THEN url ELSE text END"
+            if "text" in columns
+            else "url"
+        )
+        await self._conn.execute("BEGIN")
+        try:
+            await self._conn.execute(
+                """CREATE TABLE ads_items_new (
+                       id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       type TEXT NOT NULL,
+                       name TEXT NOT NULL,
+                       text TEXT NOT NULL,
+                       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                   )"""
+            )
+            await self._conn.execute(
+                f"""INSERT INTO ads_items_new (id, type, name, text, created_at)
+                    SELECT id, type, name, {text_expr}, created_at FROM ads_items"""
+            )
+            await self._conn.execute("DROP TABLE ads_items")
+            await self._conn.execute("ALTER TABLE ads_items_new RENAME TO ads_items")
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
 
     async def close(self) -> None:
         if self._conn:
             await self._conn.close()
+
+    @asynccontextmanager
+    async def _transaction(self):
+        """Use an isolated connection so unrelated commits cannot split a transaction."""
+        conn = await aiosqlite.connect(self._path)
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA foreign_keys = ON")
+        await conn.execute("PRAGMA busy_timeout = 5000")
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
 
     # ── Users ──────────────────────────────────────────────────────────────
 
@@ -51,17 +152,28 @@ class Database:
         ) as cur:
             row = await cur.fetchone()
         if row:
+            if row["username"] != username or row["first_name"] != first_name:
+                await self._conn.execute(
+                    "UPDATE users SET username = ?, first_name = ? WHERE tg_id = ?",
+                    (username, first_name, tg_id),
+                )
+                await self._conn.commit()
+                async with self._conn.execute(
+                    "SELECT * FROM users WHERE tg_id = ?", (tg_id,)
+                ) as cur:
+                    row = await cur.fetchone()
             return User(**dict(row)), False
-        await self._conn.execute(
-            "INSERT INTO users (tg_id, username, first_name) VALUES (?, ?, ?)",
+        cur = await self._conn.execute(
+            "INSERT OR IGNORE INTO users (tg_id, username, first_name) VALUES (?, ?, ?)",
             (tg_id, username, first_name),
         )
         await self._conn.commit()
+        created = cur.rowcount == 1
         async with self._conn.execute(
             "SELECT * FROM users WHERE tg_id = ?", (tg_id,)
         ) as cur:
             row = await cur.fetchone()
-        return User(**dict(row)), True
+        return User(**dict(row)), created
 
     async def get_all_users(self) -> list[User]:
         async with self._conn.execute("SELECT * FROM users ORDER BY id") as cur:
@@ -77,12 +189,29 @@ class Database:
     # ── Accounts pool ──────────────────────────────────────────────────────
 
     async def add_accounts(self, data_list: list[str], added_by: int) -> int:
-        rows = [(d, added_by) for d in data_list]
-        await self._conn.executemany(
-            "INSERT INTO accounts_pool (data, added_by) VALUES (?, ?)", rows
-        )
-        await self._conn.commit()
-        return len(rows)
+        added = 0
+        unique_data = list(dict.fromkeys(item.strip() for item in data_list if item.strip()))
+        async with self._account_lock:
+            for data in unique_data:
+                phone = data.split(":", 1)[0].strip()
+                cur = await self._conn.execute(
+                    """INSERT INTO accounts_pool (data, added_by)
+                       SELECT ?, ?
+                       WHERE NOT EXISTS (
+                           SELECT 1 FROM accounts_pool
+                           WHERE TRIM(
+                               CASE
+                                   WHEN INSTR(data, ':') > 0
+                                   THEN SUBSTR(data, 1, INSTR(data, ':') - 1)
+                                   ELSE data
+                               END
+                           ) = ?
+                       )""",
+                    (data, added_by, phone),
+                )
+                added += cur.rowcount
+            await self._conn.commit()
+        return added
 
     async def get_account_by_id(self, pool_id: int) -> Optional[AccountPool]:
         async with self._conn.execute(
@@ -110,7 +239,16 @@ class Database:
             return [IssuedAccount(**dict(r)) for r in await cur.fetchall()]
 
     async def claim_free_account(self) -> Optional[AccountPool]:
-        async with self._conn.execute(
+        async with self._account_lock:
+            account = await self._claim_free_account_unlocked()
+            await self._conn.commit()
+            return account
+
+    async def _claim_free_account_unlocked(
+        self, conn=None
+    ) -> Optional[AccountPool]:
+        conn = conn or self._conn
+        async with conn.execute(
             """UPDATE accounts_pool SET status = 'issued'
                WHERE id = (
                    SELECT id FROM accounts_pool WHERE status = 'free' ORDER BY id LIMIT 1
@@ -118,7 +256,6 @@ class Database:
                RETURNING id, data, status, added_by, added_at"""
         ) as cur:
             row = await cur.fetchone()
-        await self._conn.commit()
         return AccountPool(**dict(row)) if row else None
 
     async def record_issued_account(
@@ -127,13 +264,169 @@ class Database:
         user_tg_id: int,
         user_username: Optional[str],
         contest_id: Optional[int],
+        reward_slot: Optional[int] = None,
     ) -> None:
         await self._conn.execute(
-            "INSERT INTO issued_accounts (pool_id, user_tg_id, user_username, contest_id)"
-            " VALUES (?, ?, ?, ?)",
-            (pool_id, user_tg_id, user_username, contest_id),
+            "INSERT INTO issued_accounts"
+            " (pool_id, user_tg_id, user_username, contest_id, reward_slot)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (pool_id, user_tg_id, user_username, contest_id, reward_slot),
         )
         await self._conn.commit()
+
+    async def is_account_issued_to(self, pool_id: int, user_tg_id: int) -> bool:
+        async with self._conn.execute(
+            "SELECT 1 FROM issued_accounts WHERE pool_id = ? AND user_tg_id = ? LIMIT 1",
+            (pool_id, user_tg_id),
+        ) as cur:
+            return await cur.fetchone() is not None
+
+    async def mark_account_delivered(self, pool_id: int) -> None:
+        await self._conn.execute(
+            "UPDATE issued_accounts SET delivered = 1 WHERE pool_id = ?", (pool_id,)
+        )
+        await self._conn.commit()
+
+    async def fulfill_purchase(
+        self,
+        invoice_id: str,
+        user_tg_id: int,
+        user_username: Optional[str],
+    ) -> tuple[str, Optional[AccountPool]]:
+        """Atomically attach exactly one account to a paid invoice."""
+        async with self._account_lock:
+            async with self._transaction() as conn:
+                async with conn.execute(
+                    "SELECT * FROM purchases WHERE invoice_id = ? AND user_tg_id = ?",
+                    (invoice_id, user_tg_id),
+                ) as cur:
+                    purchase = await cur.fetchone()
+                if purchase is None:
+                    return "invalid", None
+
+                if purchase["status"] == "paid" and purchase["pool_id"] is not None:
+                    async with conn.execute(
+                        "SELECT * FROM accounts_pool WHERE id = ?", (purchase["pool_id"],)
+                    ) as cur:
+                        row = await cur.fetchone()
+                    return "already_paid", AccountPool(**dict(row)) if row else None
+
+                account = await self._claim_free_account_unlocked(conn)
+                if account is None:
+                    return "no_stock", None
+
+                await conn.execute(
+                    """INSERT INTO issued_accounts
+                       (pool_id, user_tg_id, user_username, contest_id, reward_slot)
+                       VALUES (?, ?, ?, NULL, NULL)""",
+                    (account.id, user_tg_id, user_username),
+                )
+                await conn.execute(
+                    """UPDATE purchases
+                       SET status = 'paid', pool_id = ?, paid_at = CURRENT_TIMESTAMP
+                       WHERE invoice_id = ?""",
+                    (account.id, invoice_id),
+                )
+                return "issued", account
+
+    async def claim_contest_reward_account(
+        self,
+        contest_id: int,
+        reward_slot: int,
+        user_tg_id: int,
+        user_username: Optional[str],
+    ) -> tuple[str, Optional[AccountPool]]:
+        """Claim one stable account slot for a contest reward."""
+        if reward_slot not in (1, 2):
+            raise ValueError("reward_slot must be 1 or 2")
+        async with self._account_lock:
+            async with self._transaction() as conn:
+                async with conn.execute(
+                    """SELECT a.*, i.delivered AS reward_delivered FROM accounts_pool a
+                       JOIN issued_accounts i ON i.pool_id = a.id
+                       WHERE i.contest_id = ? AND i.reward_slot = ?""",
+                    (contest_id, reward_slot),
+                ) as cur:
+                    row = await cur.fetchone()
+                if row:
+                    delivered = row["reward_delivered"]
+                    account_data = {
+                        key: row[key]
+                        for key in ("id", "data", "status", "added_by", "added_at")
+                    }
+                    return (
+                        "already_delivered" if delivered else "pending_delivery",
+                        AccountPool(**account_data),
+                    )
+
+                account = await self._claim_free_account_unlocked(conn)
+                if account is None:
+                    return "no_stock", None
+                await conn.execute(
+                    """INSERT INTO issued_accounts
+                       (pool_id, user_tg_id, user_username, contest_id, reward_slot)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (account.id, user_tg_id, user_username, contest_id, reward_slot),
+                )
+                return "pending_delivery", account
+
+    async def claim_referral_reward_account(
+        self, user_tg_id: int, user_username: Optional[str]
+    ) -> tuple[str, Optional[AccountPool]]:
+        """Create/retry a referral reward without ever issuing it twice."""
+        async with self._account_lock:
+            async with self._transaction() as conn:
+                async with conn.execute(
+                    "SELECT pool_id FROM referral_rewards WHERE user_tg_id = ?",
+                    (user_tg_id,),
+                ) as cur:
+                    reward = await cur.fetchone()
+                if reward and reward["pool_id"] is not None:
+                    async with conn.execute(
+                        """SELECT a.*, i.delivered AS reward_delivered
+                           FROM accounts_pool a
+                           JOIN issued_accounts i ON i.pool_id = a.id
+                           WHERE a.id = ?""",
+                        (reward["pool_id"],),
+                    ) as cur:
+                        row = await cur.fetchone()
+                    account_data = (
+                        {
+                            key: row[key]
+                            for key in ("id", "data", "status", "added_by", "added_at")
+                        }
+                        if row
+                        else None
+                    )
+                    return (
+                        (
+                            "already_delivered"
+                            if row and row["reward_delivered"]
+                            else "pending_delivery"
+                        ),
+                        AccountPool(**account_data) if account_data else None,
+                    )
+
+                if reward is None:
+                    await conn.execute(
+                        "INSERT INTO referral_rewards (user_tg_id, pool_id) VALUES (?, NULL)",
+                        (user_tg_id,),
+                    )
+
+                account = await self._claim_free_account_unlocked(conn)
+                if account is None:
+                    return "no_stock", None
+                await conn.execute(
+                    "UPDATE referral_rewards SET pool_id = ? WHERE user_tg_id = ?",
+                    (account.id, user_tg_id),
+                )
+                await conn.execute(
+                    """INSERT INTO issued_accounts
+                       (pool_id, user_tg_id, user_username, contest_id, reward_slot)
+                       VALUES (?, ?, ?, NULL, NULL)""",
+                    (account.id, user_tg_id, user_username),
+                )
+                return "pending_delivery", account
 
     async def is_account_recipient(self, tg_id: int) -> bool:
         async with self._conn.execute(
@@ -155,17 +448,34 @@ class Database:
         participant_number: int,
         status: str = "pending",
     ) -> Contest:
-        await self._conn.execute(
-            "INSERT INTO contests"
-            " (owner_tg_id, channel_id, invite_threshold, participant_number, status)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (owner_tg_id, channel_id, threshold, participant_number, status),
-        )
-        await self._conn.commit()
-        async with self._conn.execute(
-            "SELECT * FROM contests ORDER BY id DESC LIMIT 1"
-        ) as cur:
-            return Contest(**dict(await cur.fetchone()))
+        async with self._contest_lock:
+            async with self._conn.execute(
+                """SELECT * FROM contests
+                   WHERE owner_tg_id = ?
+                     AND status IN ('pending', 'active', 'reward_pending')
+                   ORDER BY id DESC LIMIT 1""",
+                (owner_tg_id,),
+            ) as cur:
+                existing = await cur.fetchone()
+            if existing:
+                return Contest(**dict(existing))
+
+            async with self._conn.execute(
+                "SELECT COALESCE(MAX(participant_number), 0) + 1 FROM contests"
+            ) as cur:
+                next_number = (await cur.fetchone())[0]
+            participant_number = max(participant_number, next_number)
+            cur = await self._conn.execute(
+                "INSERT INTO contests"
+                " (owner_tg_id, channel_id, invite_threshold, participant_number, status)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (owner_tg_id, channel_id, threshold, participant_number, status),
+            )
+            await self._conn.commit()
+            async with self._conn.execute(
+                "SELECT * FROM contests WHERE id = ?", (cur.lastrowid,)
+            ) as cur:
+                return Contest(**dict(await cur.fetchone()))
 
     async def set_contest_piarflow(
         self, contest_id: int, msg_id: Optional[int], link: Optional[str]
@@ -208,6 +518,8 @@ class Database:
         await self._conn.commit()
 
     async def set_contest_milestone(self, contest_id: int, milestone: int) -> None:
+        if milestone not in (10, 20, 30):
+            raise ValueError("milestone must be 10, 20, or 30")
         col = f"milestone_{milestone}"
         await self._conn.execute(
             f"UPDATE contests SET {col} = 1 WHERE id = ?", (contest_id,)
@@ -217,6 +529,12 @@ class Database:
     async def get_active_contests(self) -> list[Contest]:
         async with self._conn.execute(
             "SELECT * FROM contests WHERE status = 'active' ORDER BY id"
+        ) as cur:
+            return [Contest(**dict(r)) for r in await cur.fetchall()]
+
+    async def get_reward_pending_contests(self) -> list[Contest]:
+        async with self._conn.execute(
+            "SELECT * FROM contests WHERE status = 'reward_pending' ORDER BY id"
         ) as cur:
             return [Contest(**dict(r)) for r in await cur.fetchall()]
 
@@ -250,7 +568,8 @@ class Database:
     async def get_user_current_contest(self, user_tg_id: int) -> Optional[Contest]:
         async with self._conn.execute(
             "SELECT * FROM contests WHERE owner_tg_id = ?"
-            " AND status IN ('pending', 'active') ORDER BY id DESC LIMIT 1",
+            " AND status IN ('pending', 'active', 'reward_pending')"
+            " ORDER BY id DESC LIMIT 1",
             (user_tg_id,),
         ) as cur:
             row = await cur.fetchone()
@@ -317,6 +636,18 @@ class Database:
             row = await cur.fetchone()
             return Purchase(**dict(row)) if row else None
 
+    async def get_purchase_awaiting_stock(
+        self, user_tg_id: int
+    ) -> Optional[Purchase]:
+        async with self._conn.execute(
+            """SELECT * FROM purchases
+               WHERE user_tg_id = ? AND status = 'paid_pending_stock'
+               ORDER BY id DESC LIMIT 1""",
+            (user_tg_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            return Purchase(**dict(row)) if row else None
+
     async def mark_purchase_paid(self, invoice_id: str, pool_id: int) -> None:
         await self._conn.execute(
             "UPDATE purchases SET status = 'paid', pool_id = ?, paid_at = CURRENT_TIMESTAMP"
@@ -324,6 +655,24 @@ class Database:
             (pool_id, invoice_id),
         )
         await self._conn.commit()
+
+    async def mark_purchase_awaiting_stock(self, invoice_id: str) -> None:
+        await self._conn.execute(
+            """UPDATE purchases SET status = 'paid_pending_stock'
+               WHERE invoice_id = ? AND status != 'paid'""",
+            (invoice_id,),
+        )
+        await self._conn.commit()
+
+    async def get_pending_purchase_deliveries(self) -> list[Purchase]:
+        async with self._conn.execute(
+            """SELECT p.* FROM purchases p
+               LEFT JOIN issued_accounts i ON i.pool_id = p.pool_id
+               WHERE p.status = 'paid_pending_stock'
+                  OR (p.status = 'paid' AND COALESCE(i.delivered, 0) = 0)
+               ORDER BY p.id"""
+        ) as cur:
+            return [Purchase(**dict(row)) for row in await cur.fetchall()]
 
     async def cancel_pending_purchases(self, user_tg_id: int) -> None:
         await self._conn.execute(
@@ -373,9 +722,21 @@ class Database:
 
     async def has_referral_reward(self, user_tg_id: int) -> bool:
         async with self._conn.execute(
-            "SELECT 1 FROM referral_rewards WHERE user_tg_id = ? LIMIT 1", (user_tg_id,)
+            """SELECT 1 FROM referral_rewards r
+               JOIN issued_accounts i ON i.pool_id = r.pool_id
+               WHERE r.user_tg_id = ? AND i.delivered = 1 LIMIT 1""",
+            (user_tg_id,),
         ) as cur:
             return await cur.fetchone() is not None
+
+    async def get_pending_referral_reward_user_ids(self) -> list[int]:
+        async with self._conn.execute(
+            """SELECT r.user_tg_id FROM referral_rewards r
+               LEFT JOIN issued_accounts i ON i.pool_id = r.pool_id
+               WHERE r.pool_id IS NULL OR COALESCE(i.delivered, 0) = 0
+               ORDER BY r.id"""
+        ) as cur:
+            return [row[0] for row in await cur.fetchall()]
 
     async def create_referral_reward(self, user_tg_id: int, pool_id: Optional[int]) -> None:
         await self._conn.execute(
@@ -389,14 +750,12 @@ class Database:
     async def add_promo_codes(self, codes: list[str], added_by: int) -> int:
         added = 0
         for code in codes:
-            try:
-                await self._conn.execute(
-                    "INSERT OR IGNORE INTO promo_codes (code, added_by) VALUES (?, ?)",
-                    (code, added_by),
-                )
+            cur = await self._conn.execute(
+                "INSERT OR IGNORE INTO promo_codes (code, added_by) VALUES (?, ?)",
+                (code, added_by),
+            )
+            if cur.rowcount == 1:
                 added += 1
-            except Exception:
-                pass
         await self._conn.commit()
         return added
 
@@ -415,6 +774,43 @@ class Database:
     async def mark_promo_issued_to(self, promo_id: int, user_tg_id: int) -> None:
         await self._conn.execute(
             "UPDATE promo_codes SET issued_to = ? WHERE id = ?", (user_tg_id, promo_id)
+        )
+        await self._conn.commit()
+
+    async def claim_contest_reward_promo(
+        self, contest_id: int, user_tg_id: int
+    ) -> tuple[str, Optional[PromoCode]]:
+        async with self._account_lock:
+            async with self._transaction() as conn:
+                async with conn.execute(
+                    "SELECT * FROM promo_codes WHERE contest_id = ?", (contest_id,)
+                ) as cur:
+                    row = await cur.fetchone()
+                if row:
+                    return (
+                        "already_delivered" if row["delivered"] else "pending_delivery",
+                        PromoCode(**dict(row)),
+                    )
+
+                async with conn.execute(
+                    """UPDATE promo_codes
+                       SET status = 'issued', issued_at = CURRENT_TIMESTAMP,
+                           issued_to = ?, contest_id = ?
+                       WHERE id = (
+                           SELECT id FROM promo_codes
+                           WHERE status = 'free' ORDER BY id LIMIT 1
+                       )
+                       RETURNING *""",
+                    (user_tg_id, contest_id),
+                ) as cur:
+                    row = await cur.fetchone()
+                if row is None:
+                    return "no_stock", None
+                return "pending_delivery", PromoCode(**dict(row))
+
+    async def mark_promo_delivered(self, promo_id: int) -> None:
+        await self._conn.execute(
+            "UPDATE promo_codes SET delivered = 1 WHERE id = ?", (promo_id,)
         )
         await self._conn.commit()
 
@@ -468,12 +864,13 @@ class Database:
             return AdsItem(**dict(r)) if r else None
 
     async def add_ads_item(self, type: str, name: str, text: str) -> AdsItem:
-        await self._conn.execute(
+        cur = await self._conn.execute(
             "INSERT INTO ads_items (type, name, text) VALUES (?, ?, ?)", (type, name, text)
         )
         await self._conn.commit()
         async with self._conn.execute(
-            "SELECT id, type, name, text, created_at FROM ads_items ORDER BY id DESC LIMIT 1"
+            "SELECT id, type, name, text, created_at FROM ads_items WHERE id = ?",
+            (cur.lastrowid,),
         ) as cur:
             return AdsItem(**dict(await cur.fetchone()))
 

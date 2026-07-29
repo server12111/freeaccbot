@@ -13,7 +13,6 @@ class UserMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict[str, Any],
     ) -> Any:
-        user = None
         if isinstance(event, (Message, CallbackQuery)):
             from_user = event.from_user
             if from_user:

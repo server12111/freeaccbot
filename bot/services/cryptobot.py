@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Optional
 import aiohttp
@@ -27,34 +28,45 @@ class CryptoBotService:
             "allow_comments": False,
             "allow_anonymous": True,
         }
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"{CRYPTOBOT_API}/createInvoice",
-                json=data,
-                headers=self._headers,
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as resp:
-                body = await resp.json()
-                if body.get("ok"):
-                    return body["result"]
-                logger.error("CryptoBot createInvoice error: %s", body)
-                return None
+        body = await self._request("POST", "createInvoice", json=data)
+        if body and body.get("ok"):
+            return body.get("result")
+        if body:
+            logger.error("CryptoBot createInvoice rejected: %s", body.get("error"))
+        return None
 
     async def get_invoice(self, invoice_id: str) -> Optional[dict]:
         """Fetch invoice by ID. Returns invoice dict or None."""
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                f"{CRYPTOBOT_API}/getInvoices",
-                params={"invoice_ids": invoice_id},
-                headers=self._headers,
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as resp:
-                body = await resp.json()
-                if body.get("ok"):
-                    items = body["result"].get("items", [])
-                    return items[0] if items else None
-                logger.error("CryptoBot getInvoices error: %s", body)
-                return None
+        body = await self._request(
+            "GET", "getInvoices", params={"invoice_ids": invoice_id}
+        )
+        if body and body.get("ok"):
+            items = body.get("result", {}).get("items", [])
+            return items[0] if items else None
+        if body:
+            logger.error("CryptoBot getInvoices rejected: %s", body.get("error"))
+        return None
+
+    async def _request(self, method: str, endpoint: str, **kwargs) -> Optional[dict]:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.request(
+                    method,
+                    f"{CRYPTOBOT_API}/{endpoint}",
+                    headers=self._headers,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                    **kwargs,
+                ) as resp:
+                    if resp.status < 200 or resp.status >= 300:
+                        logger.error(
+                            "CryptoBot %s returned HTTP %s", endpoint, resp.status
+                        )
+                        return None
+                    body = await resp.json()
+                    return body if isinstance(body, dict) else None
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            logger.warning("CryptoBot %s request failed: %s", endpoint, exc)
+            return None
 
     def is_configured(self) -> bool:
         return bool(self._token)

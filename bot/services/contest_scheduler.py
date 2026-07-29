@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
@@ -11,7 +12,13 @@ if TYPE_CHECKING:
     from bot.userbot.manager import UserbotManager
 
 from bot.keyboards.inline import warmup_bot_kb, back_to_menu_kb
-from bot.constants import E_CHECK, E_CROSS, E_LOADING, EMOJI_CONFETTI, E_LINK, E_UNLOCK, EMOJI_TROPHY
+from bot.constants import (
+    E_CROSS,
+    E_LOADING,
+    EMOJI_CONFETTI,
+    E_LINK,
+    EMOJI_TROPHY,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,15 +42,27 @@ class ContestSchedulerService:
         self._task: Optional[asyncio.Task] = None
         self._last_launch_date: Optional[str] = None
         self._last_close_date: Optional[str] = None
+        self._reward_lock = asyncio.Lock()
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._loop())
         logger.info("ContestSchedulerService started")
 
-    def stop(self) -> None:
+    async def stop(self) -> None:
         if self._task:
             self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
         logger.info("ContestSchedulerService stopped")
+
+    async def close_contest(self, contest_id: int) -> bool:
+        contest = await self._db.get_contest(contest_id)
+        if not contest or contest.status not in {"active", "reward_pending"}:
+            return False
+        return await self._close_one(contest)
 
     async def _loop(self) -> None:
         self._last_launch_date = await self._db.get_setting("scheduler_last_launch_date", "")
@@ -78,6 +97,8 @@ class ContestSchedulerService:
             await self._db.set_setting("scheduler_last_close_date", today)
             await self._close_all_active()
 
+        await self._retry_pending_rewards()
+
     def _should_fire(self, now: datetime, time_str: str, today: str, key: str) -> bool:
         try:
             h, m = (int(x) for x in time_str.split(":"))
@@ -100,7 +121,10 @@ class ContestSchedulerService:
 
     async def _check_low_stock(self) -> None:
         acc_count = await self._db.get_free_accounts_count()
-        acc_threshold = int(await self._db.get_setting("account_low_stock_alert", "3"))
+        try:
+            acc_threshold = int(await self._db.get_setting("account_low_stock_alert", "3"))
+        except ValueError:
+            acc_threshold = 3
         if acc_count <= acc_threshold:
             await self._notify_admins(
                 f"⚠️ <b>Аккаунты заканчиваются!</b>\n"
@@ -109,7 +133,10 @@ class ContestSchedulerService:
             )
 
         promo_count = await self._db.get_free_promo_count()
-        promo_threshold = int(await self._db.get_setting("promo_low_stock_alert", "5"))
+        try:
+            promo_threshold = int(await self._db.get_setting("promo_low_stock_alert", "5"))
+        except ValueError:
+            promo_threshold = 5
         if promo_count <= promo_threshold:
             await self._notify_admins(
                 f"⚠️ <b>Промокоды заканчиваются!</b>\n"
@@ -135,10 +162,6 @@ class ContestSchedulerService:
             return
 
         logger.info("Scheduler: launching %d pending contests", len(pending))
-
-        for i, contest in enumerate(pending, start=1):
-            await self._db.set_contest_participant_number(contest.id, i)
-            contest.participant_number = i
 
         for contest in pending:
             try:
@@ -203,14 +226,42 @@ class ContestSchedulerService:
                 logger.exception("Scheduler: failed to close contest #%d", contest.id)
             await asyncio.sleep(1)
 
-    async def _close_one(self, contest) -> None:
-        count = contest.invite_count
+    async def _close_one(self, contest) -> bool:
+        async with self._reward_lock:
+            # The monitor may update the counter after a caller loaded this
+            # object. Always close using the latest persisted value.
+            contest = await self._db.get_contest(contest.id)
+            if not contest or contest.status not in {"active", "reward_pending"}:
+                return False
+            await self._close_one_locked(contest)
+            return True
+
+    async def _close_one_locked(self, contest) -> None:
+        count = max(0, contest.invite_count - contest.invite_count_offset)
         tier = 30 if count >= 30 else (20 if count >= 20 else (10 if count >= 10 else 0))
 
         if tier >= 10:
-            await self._issue_tier_rewards(contest, tier)
-            await self._db.set_contest_status(contest.id, "finished")
-            await self._handle_referral_win(contest.owner_tg_id)
+            first_attempt = contest.status != "reward_pending"
+            if first_attempt:
+                await self._db.set_contest_status(contest.id, "reward_pending")
+            complete = await self._issue_tier_rewards(contest, tier)
+            if complete:
+                await self._db.set_contest_status(contest.id, "finished")
+                await self._handle_referral_win(contest.owner_tg_id)
+            elif first_attempt:
+                try:
+                    await self._bot.send_message(
+                        contest.owner_tg_id,
+                        "⚠️ <b>Конкурс завершён, награда зарезервирована.</b>\n\n"
+                        "Часть призов временно закончилась. Бот выдаст недостающее "
+                        "автоматически, как только администратор пополнит пул.",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+                await self._notify_admins(
+                    f"⚠️ Награда конкурса #{contest.id} ожидает пополнения пула."
+                )
         else:
             await self._db.set_contest_status(contest.id, "expired")
             try:
@@ -228,44 +279,68 @@ class ContestSchedulerService:
 
         logger.info("Scheduler: contest #%d closed (count=%d, tier=%d)", contest.id, count, tier)
 
-    async def _issue_tier_rewards(self, contest, tier: int) -> None:
+    async def _issue_tier_rewards(self, contest, tier: int) -> bool:
         user_tg_id = contest.owner_tg_id
         contest_id = contest.id
-        count = contest.invite_count
+        count = max(0, contest.invite_count - contest.invite_count_offset)
         user = await self._db.get_user_by_tg_id(user_tg_id)
         user_username = user.username if user else None
-        display_name = f"@{user_username}" if user_username else (user.first_name if user and user.first_name else "друг")
+        display_name = html.escape(
+            f"@{user_username}"
+            if user_username
+            else (user.first_name if user and user.first_name else "друг")
+        )
 
         tier_label = TIER_30_TEXT if tier >= 30 else (TIER_20_TEXT if tier >= 20 else TIER_10_TEXT)
+        complete = True
 
-        # Issue first account (all tiers)
-        account1 = await self._db.claim_free_account()
-        if account1:
+        state1, account1 = await self._db.claim_contest_reward_account(
+            contest_id, 1, user_tg_id, user_username
+        )
+        if account1 and state1 == "pending_delivery":
             parts = account1.data.split(":", 1)
             phone1 = parts[0].strip()
-            await self._db.record_issued_account(account1.id, user_tg_id, user_username, contest_id)
             try:
                 from bot.keyboards.inline import get_code_kb
+                notify_template = await self._db.get_setting("notify_text", "")
+                if notify_template:
+                    winner_text = html.escape(notify_template).replace(
+                        "{account}", f"<code>{html.escape(phone1)}</code>"
+                    )
+                    winner_text += (
+                        f"\n\nУчастников собрано: <b>{count}</b>\n"
+                        f"Награда: {tier_label}\n\n"
+                        "Нажми кнопку ниже чтобы получить код входа 👇"
+                    )
+                else:
+                    winner_text = (
+                        f"{EMOJI_TROPHY} <b>Поздравляем! Ты выиграл конкурс!</b>\n\n"
+                        f"Участников собрано: <b>{count}</b>\n"
+                        f"Награда: {tier_label}\n\n"
+                        "📱 <b>Аккаунт #1:</b>\n"
+                        f"Номер телефона: <code>{html.escape(phone1)}</code>\n\n"
+                        "Нажми кнопку ниже чтобы получить код входа 👇"
+                    )
                 await self._bot.send_message(
                     user_tg_id,
-                    f"{EMOJI_TROPHY} <b>Поздравляем! Ты выиграл конкурс!</b>\n\n"
-                    f"Участников собрано: <b>{count}</b>\n"
-                    f"Награда: {tier_label}\n\n"
-                    f"📱 <b>Аккаунт #1:</b>\n"
-                    f"Номер телефона: <code>{phone1}</code>\n\n"
-                    f"Нажми кнопку ниже чтобы получить код входа 👇",
+                    winner_text,
                     parse_mode="HTML",
                     reply_markup=get_code_kb(account1.id),
                 )
-            except Exception:
-                pass
-            await self._check_low_stock()
+                await self._db.mark_account_delivered(account1.id)
+            except Exception as exc:
+                logger.warning("Cannot deliver contest account #%s: %s", account1.id, exc)
+                complete = False
+            else:
+                await self._check_low_stock()
+        elif account1 is None:
+            complete = False
 
-        # Issue promo code (tier 20+)
         if tier >= 20:
-            promo = await self._db.claim_free_promo()
-            if promo:
-                await self._db.mark_promo_issued_to(promo.id, user_tg_id)
+            promo_state, promo = await self._db.claim_contest_reward_promo(
+                contest_id, user_tg_id
+            )
+            if promo and promo_state == "pending_delivery":
                 try:
                     await self._bot.send_message(
                         user_tg_id,
@@ -275,40 +350,88 @@ class ContestSchedulerService:
                         f"👉 https://t.me/feAutoSenderbot",
                         parse_mode="HTML",
                     )
-                except Exception:
-                    pass
-                await self._check_low_stock()
-            else:
-                await self._notify_admins(
-                    f"⚠️ <b>Промокоды закончились!</b>\n"
-                    f"Пользователь {user_tg_id} выиграл тир {tier}, но промокодов нет.\n"
-                    "Добавьте промокоды через /admin → 🎟 Промокоды"
-                )
+                    await self._db.mark_promo_delivered(promo.id)
+                except Exception as exc:
+                    logger.warning("Cannot deliver contest promo #%s: %s", promo.id, exc)
+                    complete = False
+                else:
+                    await self._check_low_stock()
+            elif promo is None:
+                complete = False
+                logger.warning("No promo available for contest #%s", contest_id)
 
-        # Issue second account (tier 30)
         if tier >= 30:
-            account2 = await self._db.claim_free_account()
-            if account2:
+            state2, account2 = await self._db.claim_contest_reward_account(
+                contest_id, 2, user_tg_id, user_username
+            )
+            if account2 and state2 == "pending_delivery":
                 parts2 = account2.data.split(":", 1)
                 phone2 = parts2[0].strip()
-                await self._db.record_issued_account(account2.id, user_tg_id, user_username, contest_id)
                 try:
                     from bot.keyboards.inline import get_code_kb
                     await self._bot.send_message(
                         user_tg_id,
                         f"📱 <b>Аккаунт #2:</b>\n"
                         f"Номер телефона: <code>{phone2}</code>\n\n"
-                        f"Нажми кнопку ниже чтобы получить код входа 👇",
+                        "Нажми кнопку ниже чтобы получить код входа 👇",
                         parse_mode="HTML",
                         reply_markup=get_code_kb(account2.id),
                     )
-                except Exception:
-                    pass
-                await self._check_low_stock()
+                    await self._db.mark_account_delivered(account2.id)
+                except Exception as exc:
+                    logger.warning("Cannot deliver contest account #%s: %s", account2.id, exc)
+                    complete = False
+                else:
+                    await self._check_low_stock()
+            elif account2 is None:
+                complete = False
 
-        # Send warmup message and review request
-        await self._send_warmup_message(user_tg_id, display_name)
-        await self._send_review_request(user_tg_id)
+        if complete:
+            await self._send_warmup_message(user_tg_id, display_name)
+            await self._send_review_request(user_tg_id)
+        return complete
+
+    async def _retry_pending_rewards(self) -> None:
+        from bot.services.account_issuer import AccountIssuerService
+
+        issuer = AccountIssuerService(self._bot, self._db, self._config)
+        for purchase in await self._db.get_pending_purchase_deliveries():
+            try:
+                user = await self._db.get_user_by_tg_id(purchase.user_tg_id)
+                username = user.username if user else None
+                state, account = await self._db.fulfill_purchase(
+                    purchase.invoice_id, purchase.user_tg_id, username
+                )
+                if account is None:
+                    continue
+                delivered = await issuer.deliver(
+                    account,
+                    purchase.user_tg_id,
+                    username,
+                    notify_admins=state == "issued",
+                )
+                if delivered and state == "issued":
+                    await self._db.add_log(
+                        "account_bought_auto",
+                        f"user={purchase.user_tg_id} invoice={purchase.invoice_id}",
+                    )
+            except Exception:
+                logger.exception(
+                    "Cannot retry purchase delivery for invoice %s",
+                    purchase.invoice_id,
+                )
+
+        for contest in await self._db.get_reward_pending_contests():
+            try:
+                await self._close_one(contest)
+            except Exception:
+                logger.exception("Cannot retry reward for contest #%s", contest.id)
+
+        for user_tg_id in await self._db.get_pending_referral_reward_user_ids():
+            try:
+                await self._issue_referral_reward(user_tg_id, notify_pending=False)
+            except Exception:
+                logger.exception("Cannot retry referral reward for user %s", user_tg_id)
 
     async def _send_review_request(self, user_tg_id: int) -> None:
         from bot.keyboards.inline import review_request_kb
@@ -354,19 +477,24 @@ class ContestSchedulerService:
             if not already:
                 await self._issue_referral_reward(ref.referrer_tg_id)
 
-    async def _issue_referral_reward(self, referrer_tg_id: int) -> None:
+    async def _issue_referral_reward(
+        self, referrer_tg_id: int, *, notify_pending: bool = True
+    ) -> None:
         user = await self._db.get_user_by_tg_id(referrer_tg_id)
         user_username = user.username if user else None
-        display_name = f"@{user_username}" if user_username else (user.first_name if user and user.first_name else "друг")
+        display_name = html.escape(
+            f"@{user_username}"
+            if user_username
+            else (user.first_name if user and user.first_name else "друг")
+        )
 
-        account = await self._db.claim_free_account()
-        pool_id = account.id if account else None
-        await self._db.create_referral_reward(referrer_tg_id, pool_id)
+        state, account = await self._db.claim_referral_reward_account(
+            referrer_tg_id, user_username
+        )
 
-        if account:
+        if account and state == "pending_delivery":
             parts = account.data.split(":", 1)
             phone = parts[0].strip()
-            await self._db.record_issued_account(account.id, referrer_tg_id, user_username, None)
             try:
                 from bot.keyboards.inline import get_code_kb
                 await self._bot.send_message(
@@ -378,12 +506,14 @@ class ContestSchedulerService:
                     parse_mode="HTML",
                     reply_markup=get_code_kb(account.id),
                 )
-            except Exception:
-                pass
+                await self._db.mark_account_delivered(account.id)
+            except Exception as exc:
+                logger.warning("Cannot deliver referral reward to %s: %s", referrer_tg_id, exc)
+                return
             await self._send_warmup_message(referrer_tg_id, display_name)
             await self._check_low_stock()
             logger.info("Referral reward issued to user %d (pool_id=%d)", referrer_tg_id, account.id)
-        else:
+        elif account is None and notify_pending:
             try:
                 await self._bot.send_message(
                     referrer_tg_id,

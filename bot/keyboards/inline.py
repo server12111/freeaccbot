@@ -31,14 +31,18 @@ def _url_btn(text: str, url: str, style: str = "", icon: str = "") -> InlineKeyb
     return InlineKeyboardButton(**kwargs)
 
 
-def main_menu_kb(has_contest: bool = False, reviews_url: str = "") -> InlineKeyboardMarkup:
+def main_menu_kb(
+    has_contest: bool = False,
+    reviews_url: str = "",
+    account_price: str = "0.5",
+) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     if has_contest:
         builder.row(_btn("Мой прогресс", "my_progress", _S_PRI, I_CHART_UP))
     else:
         builder.row(_btn("Получить бесплатно", "get_account", _S_OK, I_GIFT))
     builder.row(
-        _btn("Купить · $0.5", "buy_account", _S_PRI, I_WALLET),
+        _btn(f"Купить · ${account_price}", "buy_account", _S_PRI, I_WALLET),
         _btn("Как работает", "tutorial", _S_PRI, I_INFO),
     )
     builder.row(_btn("Рефералы", "referrals", _S_PRI, I_PEOPLE))
@@ -52,13 +56,22 @@ def main_menu_kb(has_contest: bool = False, reviews_url: str = "") -> InlineKeyb
     return builder.as_markup()
 
 
-def subscription_wall_kb(channel_id: str) -> InlineKeyboardMarkup:
+def subscription_wall_kb(
+    channel_id: str, channel_username: str = ""
+) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    try:
-        cid = int(channel_id)
-        chan_link = f"https://t.me/c/{str(abs(cid))[3:]}"
-    except Exception:
-        chan_link = "https://t.me"
+    username = channel_username.strip().lstrip("@")
+    if username:
+        chan_link = f"https://t.me/{username}"
+    elif channel_id.strip().startswith("@"):
+        chan_link = f"https://t.me/{channel_id.strip().lstrip('@')}"
+    else:
+        try:
+            cid = int(channel_id)
+            raw = str(abs(cid))
+            chan_link = f"https://t.me/c/{raw[3:]}" if raw.startswith("100") else "https://t.me"
+        except (TypeError, ValueError):
+            chan_link = "https://t.me"
     builder.row(_url_btn("Перейти в канал", chan_link, _S_OK, I_BROADCAST))
     builder.row(_btn("Я подписался", "check_subscription", _S_OK, I_CHECK))
     return builder.as_markup()

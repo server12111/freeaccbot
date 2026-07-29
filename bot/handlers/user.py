@@ -1,5 +1,8 @@
+import html
 import logging
+from decimal import Decimal, InvalidOperation
 from aiogram import Router, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -14,11 +17,9 @@ from bot.keyboards.inline import (
     ads_main_kb, ads_section_kb, ads_item_kb,
 )
 from bot.constants import (
-    EMOJI_WELCOME, EMOJI_CONFETTI, EMOJI_TROPHY,
-    EMOJI_BOOK, EMOJI_ERROR, EMOJI_PROGRESS,
-    E_LINK, E_UNLOCK, E_LOADING, E_SETTINGS,
-    E_WALLET, E_COIN, E_CHECK, E_CROSS, E_LOCK,
-    E_GIFT, E_INFO, E_BELL, E_CLOCK,
+    EMOJI_WELCOME, EMOJI_BOOK, EMOJI_ERROR, EMOJI_PROGRESS,
+    E_LINK, E_UNLOCK, E_LOADING, E_WALLET, E_COIN,
+    E_CHECK, E_CROSS, E_CLOCK,
 )
 
 router = Router()
@@ -32,10 +33,15 @@ class UserStates(StatesGroup):
 async def _menu_kb(db: Database, has_contest: bool = False) -> InlineKeyboardMarkup:
     from bot.keyboards.inline import main_menu_kb
     reviews_url = await db.get_setting("reviews_url", "")
-    return main_menu_kb(has_contest=has_contest, reviews_url=reviews_url)
+    return main_menu_kb(
+        has_contest=has_contest,
+        reviews_url=reviews_url,
+        account_price=Config.ACCOUNT_PRICE_USDT,
+    )
 
 
 def _build_progress_text(count: int, offset: int = 0, link: str = "") -> str:
+    count = max(0, count - offset)
     unlocked = []
     if count >= 10:
         unlocked.append("1 аккаунт")
@@ -101,7 +107,7 @@ async def cmd_start(message: Message, db: Database, config: Config) -> None:
         await _handle_referral_param(message, db, args[1][4:])
 
     contest = await db.get_user_current_contest(message.from_user.id)
-    name = message.from_user.first_name or "друг"
+    name = html.escape(message.from_user.first_name or "друг")
     await message.answer(
         f"{EMOJI_WELCOME} <b>Бесплатные аккаунты</b>\n\n"
         f"Привет, <b>{name}</b>! 👋\n\n"
@@ -110,7 +116,7 @@ async def cmd_start(message: Message, db: Database, config: Config) -> None:
         f"• 10 чел. → 1 аккаунт\n"
         f"• 20 чел. → 2 дня рассылки @feAutoSenderbot\n"
         f"• 30 чел. → ещё +1 аккаунт\n\n"
-        f"Или купи аккаунт сразу за <b>$0.5</b> {E_WALLET}\n\n"
+        f"Или купи аккаунт сразу за <b>${config.ACCOUNT_PRICE_USDT}</b> {E_WALLET}\n\n"
         f"Выбирай 👇",
         parse_mode="HTML",
         reply_markup=await _menu_kb(db, has_contest=bool(contest)),
@@ -121,10 +127,15 @@ async def cmd_start(message: Message, db: Database, config: Config) -> None:
 async def cb_back_to_menu(callback: CallbackQuery, db: Database) -> None:
     await callback.answer()
     contest = await db.get_user_current_contest(callback.from_user.id)
-    await callback.message.edit_text(
-        "Главное меню 👇",
-        reply_markup=await _menu_kb(db, has_contest=bool(contest)),
-    )
+    markup = await _menu_kb(db, has_contest=bool(contest))
+    try:
+        await callback.message.edit_text("Главное меню 👇", reply_markup=markup)
+    except TelegramBadRequest:
+        try:
+            await callback.message.delete()
+        except TelegramBadRequest:
+            pass
+        await callback.message.answer("Главное меню 👇", reply_markup=markup)
 
 
 @router.callback_query(F.data == "tutorial")
@@ -144,7 +155,8 @@ async def cb_tutorial(callback: CallbackQuery, db: Database, config: Config) -> 
             f"• 10 чел. → 1 аккаунт {E_UNLOCK}\n"
             f"• 20 чел. → 2 дня рассылки @feAutoSenderbot\n"
             f"• 30 чел. → ещё +1 аккаунт\n\n"
-            f"{E_WALLET} Не хочешь ждать? Купи аккаунт сразу за <b>$0.5</b>."
+            f"{E_WALLET} Не хочешь ждать? Купи аккаунт сразу за "
+            f"<b>${config.ACCOUNT_PRICE_USDT}</b>."
         )
 
     if video_id:
@@ -152,14 +164,35 @@ async def cb_tutorial(callback: CallbackQuery, db: Database, config: Config) -> 
             await callback.message.delete()
         except Exception:
             pass
-        await callback.message.answer_video(
-            video=video_id,
-            caption=text,
-            parse_mode="HTML",
-            reply_markup=tutorial_kb(),
-        )
+        caption = text if len(text) <= 900 else "📖 <b>Как это работает</b>"
+        try:
+            await callback.message.answer_video(
+                video=video_id,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=tutorial_kb(),
+            )
+        except TelegramBadRequest:
+            await callback.message.answer_video(
+                video=video_id,
+                caption=html.escape(caption),
+                parse_mode="HTML",
+                reply_markup=tutorial_kb(),
+            )
+        if len(text) > 900:
+            try:
+                await callback.message.answer(text, parse_mode="HTML")
+            except TelegramBadRequest:
+                await callback.message.answer(html.escape(text), parse_mode="HTML")
     else:
-        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=tutorial_kb())
+        try:
+            await callback.message.edit_text(
+                text, parse_mode="HTML", reply_markup=tutorial_kb()
+            )
+        except TelegramBadRequest:
+            await callback.message.edit_text(
+                html.escape(text), parse_mode="HTML", reply_markup=tutorial_kb()
+            )
 
 
 @router.callback_query(F.data == "check_subscription")
@@ -169,7 +202,9 @@ async def cb_check_subscription(callback: CallbackQuery, config: Config, db: Dat
     SubscriptionMiddleware._cache.pop(callback.from_user.id, None)
 
     try:
-        member = await callback.bot.get_chat_member(int(config.CHANNEL_ID), callback.from_user.id)
+        channel = config.CHANNEL_ID.strip()
+        chat_id = int(channel) if channel.lstrip("-").isdigit() else channel
+        member = await callback.bot.get_chat_member(chat_id, callback.from_user.id)
         is_sub = member.status in {"member", "administrator", "creator", "restricted"}
     except Exception:
         is_sub = False
@@ -185,7 +220,9 @@ async def cb_check_subscription(callback: CallbackQuery, config: Config, db: Dat
         await callback.message.edit_text(
             f"{E_CROSS} Ты ещё не подписался.\n\nПодпишись на канал и нажми кнопку снова.",
             parse_mode="HTML",
-            reply_markup=subscription_wall_kb(config.CHANNEL_ID),
+            reply_markup=subscription_wall_kb(
+                config.CHANNEL_ID, config.CHANNEL_USERNAME
+            ),
         )
 
 
@@ -208,6 +245,13 @@ async def cb_get_account(callback: CallbackQuery, db: Database, config: Config) 
             )
         elif existing.status == "active" and existing.piarflow_link:
             await _show_progress(callback.message, existing, db)
+        elif existing.status == "reward_pending":
+            await callback.message.edit_text(
+                "🎁 <b>Конкурс завершён, награда ожидает выдачи.</b>\n\n"
+                "Бот отправит недостающие призы автоматически после пополнения пула.",
+                parse_mode="HTML",
+                reply_markup=back_to_menu_kb(),
+            )
         else:
             await callback.message.edit_text(
                 f"{E_LOADING} Твой конкурс уже создаётся...\nПодожди ~30 секунд.",
@@ -243,6 +287,12 @@ async def cb_confirm_create_contest(
             launch_info = f"сегодня в {start_time}" if start_time else "в ближайшее время"
             await callback.message.edit_text(
                 f"{E_CLOCK} Заявка уже в очереди. Запуск {launch_info}.",
+                parse_mode="HTML",
+                reply_markup=back_to_menu_kb(),
+            )
+        elif existing.status == "reward_pending":
+            await callback.message.edit_text(
+                "🎁 Награда за конкурс ожидает автоматической выдачи.",
                 parse_mode="HTML",
                 reply_markup=back_to_menu_kb(),
             )
@@ -361,6 +411,16 @@ async def cb_buy_account(callback: CallbackQuery, db: Database, config: Config) 
         )
         return
 
+    waiting = await db.get_purchase_awaiting_stock(callback.from_user.id)
+    if waiting:
+        await callback.message.edit_text(
+            "⏳ <b>Твоя предыдущая оплата уже подтверждена.</b>\n\n"
+            "Аккаунт будет отправлен автоматически после пополнения пула.",
+            parse_mode="HTML",
+            reply_markup=check_payment_kb(waiting.invoice_id),
+        )
+        return
+
     await db.cancel_pending_purchases(callback.from_user.id)
 
     amount = config.ACCOUNT_PRICE_USDT
@@ -378,7 +438,19 @@ async def cb_buy_account(callback: CallbackQuery, db: Database, config: Config) 
         return
 
     invoice_id = str(invoice["invoice_id"])
-    pay_url = invoice["pay_url"]
+    pay_url = (
+        invoice.get("bot_invoice_url")
+        or invoice.get("pay_url")
+        or invoice.get("web_app_invoice_url")
+    )
+    if not pay_url:
+        logger.error("CryptoBot invoice %s has no payment URL", invoice_id)
+        await callback.message.edit_text(
+            f"{EMOJI_ERROR} Счёт создан без ссылки на оплату. Попробуй позже.",
+            parse_mode="HTML",
+            reply_markup=back_to_menu_kb(),
+        )
+        return
     await db.create_purchase(callback.from_user.id, invoice_id, amount)
 
     await callback.message.edit_text(
@@ -414,11 +486,27 @@ async def cb_check_payment(
         )
         return
 
+    from bot.services.account_issuer import AccountIssuerService
+    issuer = AccountIssuerService(callback.bot, db, config)
+
     if purchase.status == "paid":
+        result, account = await db.fulfill_purchase(
+            invoice_id, callback.from_user.id, callback.from_user.username
+        )
+        delivered = account is not None and await issuer.deliver(
+            account,
+            callback.from_user.id,
+            callback.from_user.username,
+            notify_admins=False,
+        )
         await callback.message.edit_text(
-            f"{E_CHECK} Аккаунт уже был выдан по этому счёту.",
+            (
+                f"{E_CHECK} Аккаунт повторно отправлен. Смотри сообщение выше."
+                if delivered
+                else f"{EMOJI_ERROR} Не удалось повторно отправить аккаунт. Попробуй ещё раз."
+            ),
             parse_mode="HTML",
-            reply_markup=back_to_menu_kb(),
+            reply_markup=check_payment_kb(invoice_id),
         )
         return
 
@@ -440,34 +528,75 @@ async def cb_check_payment(
         )
         return
 
-    from bot.services.account_issuer import AccountIssuerService
-    issuer = AccountIssuerService(callback.bot, db, config)
-    issued = await issuer.issue(
-        user_tg_id=callback.from_user.id,
-        user_username=callback.from_user.username,
-        contest_id=None,
+    try:
+        paid_amount = Decimal(str(invoice.get("amount", "")))
+        expected_amount = Decimal(purchase.amount)
+    except (InvalidOperation, ValueError):
+        paid_amount = expected_amount = Decimal("-1")
+    payload = str(invoice.get("payload") or "")
+    if (
+        str(invoice.get("asset", "")).upper() != "USDT"
+        or paid_amount != expected_amount
+        or (payload and payload != str(callback.from_user.id))
+    ):
+        logger.error(
+            "Invoice validation failed: invoice=%s user=%s asset=%r amount=%r payload=%r",
+            invoice_id,
+            callback.from_user.id,
+            invoice.get("asset"),
+            invoice.get("amount"),
+            invoice.get("payload"),
+        )
+        await callback.message.edit_text(
+            f"{EMOJI_ERROR} Данные платежа не совпали со счётом. Обратитесь к администратору.",
+            parse_mode="HTML",
+            reply_markup=back_to_menu_kb(),
+        )
+        return
+
+    result, account = await db.fulfill_purchase(
+        invoice_id, callback.from_user.id, callback.from_user.username
     )
 
-    if not issued:
+    if result == "no_stock":
+        await db.mark_purchase_awaiting_stock(invoice_id)
         await callback.message.edit_text(
-            f"⚠️ Оплата получена, но аккаунты временно закончились.\n"
+            "⚠️ Оплата получена, но аккаунты временно закончились.\n"
             "Администратор добавит — ты получишь первым!",
             reply_markup=back_to_menu_kb(),
         )
         await db.add_log("buy_no_stock", f"user={callback.from_user.id} invoice={invoice_id}")
         return
+    if account is None:
+        await callback.message.edit_text(
+            f"{EMOJI_ERROR} Не удалось связать оплату с аккаунтом. Обратитесь к администратору.",
+            parse_mode="HTML",
+            reply_markup=back_to_menu_kb(),
+        )
+        return
 
-    # Mark purchase paid using last issued pool_id
-    history = await db.get_issued_history(1)
-    if history and history[0].user_tg_id == callback.from_user.id:
-        await db.mark_purchase_paid(invoice_id, history[0].pool_id)
+    delivered = await issuer.deliver(
+        account,
+        callback.from_user.id,
+        callback.from_user.username,
+        notify_admins=result == "issued",
+    )
+    if not delivered:
+        await callback.message.edit_text(
+            "⚠️ Оплата подтверждена и аккаунт зарезервирован, но сообщение не отправилось.\n"
+            "Нажми «Я оплатил» ещё раз для повторной отправки.",
+            parse_mode="HTML",
+            reply_markup=check_payment_kb(invoice_id),
+        )
+        return
 
     await callback.message.edit_text(
         f"{E_CHECK} Оплата прошла — аккаунт выдан! Смотри сообщение выше.",
         parse_mode="HTML",
         reply_markup=back_to_menu_kb(),
     )
-    await db.add_log("account_bought", f"user={callback.from_user.id} invoice={invoice_id}")
+    if result == "issued":
+        await db.add_log("account_bought", f"user={callback.from_user.id} invoice={invoice_id}")
 
 
 @router.callback_query(F.data == "cancel_payment")
@@ -479,8 +608,24 @@ async def cb_cancel_payment(callback: CallbackQuery, db: Database) -> None:
 
 @router.callback_query(F.data.startswith("get_code:"))
 async def cb_get_code(callback: CallbackQuery, db: Database, manager) -> None:
-    pool_id = int(callback.data.split(":")[1])
+    try:
+        pool_id = int(callback.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректный запрос.", show_alert=True)
+        return
     await callback.answer()
+
+    if not await db.is_account_issued_to(pool_id, callback.from_user.id):
+        logger.warning(
+            "Denied account code access: user=%s pool_id=%s",
+            callback.from_user.id,
+            pool_id,
+        )
+        await callback.message.answer(
+            f"{EMOJI_ERROR} Этот аккаунт выдан другому пользователю.",
+            parse_mode="HTML",
+        )
+        return
 
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -503,18 +648,15 @@ async def cb_get_code(callback: CallbackQuery, db: Database, manager) -> None:
         )
         return
 
-    if not manager.is_connected:
-        await callback.message.answer(
-            f"{EMOJI_ERROR} Система недоступна. Обратитесь к администратору.",
-            parse_mode="HTML",
-        )
-        return
-
     status_msg = await callback.message.answer(
         f"{E_LOADING} Ищем последний код входа...",
         parse_mode="HTML",
     )
-    code = await manager.get_telegram_auth_code(phone, session_str)
+    try:
+        code = await manager.get_telegram_auth_code(phone, session_str)
+    except Exception as exc:
+        logger.warning("Cannot fetch auth code for pool %s: %s", pool_id, exc)
+        code = None
 
     if code:
         await status_msg.edit_text(
@@ -581,7 +723,19 @@ async def cb_ads_item(callback: CallbackQuery, db: Database) -> None:
     if not item:
         await callback.message.edit_text("Элемент не найден.", reply_markup=ads_main_kb())
         return
-    await callback.message.edit_text(item.text, parse_mode="HTML", reply_markup=ads_item_kb(item.type))
+    try:
+        await callback.message.edit_text(
+            item.text,
+            parse_mode="HTML",
+            reply_markup=ads_item_kb(item.type),
+        )
+    except TelegramBadRequest:
+        logger.warning("Invalid HTML in ads item %s; sending escaped text", item.id)
+        await callback.message.edit_text(
+            html.escape(item.text),
+            parse_mode="HTML",
+            reply_markup=ads_item_kb(item.type),
+        )
 
 
 @router.callback_query(F.data == "write_review")

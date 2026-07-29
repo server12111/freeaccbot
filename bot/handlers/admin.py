@@ -1,5 +1,8 @@
+import html
 import logging
-from aiogram import Router, F, Bot
+import re
+from urllib.parse import urlparse
+from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -17,9 +20,8 @@ from bot.keyboards.inline import (
     schedule_kb, promos_admin_kb, admin_ads_kb,
 )
 from bot.constants import (
-    E_SETTINGS, E_BOX, E_CHART, E_BROADCAST, E_FILE,
-    E_CHECK, E_CROSS, E_BELL, E_INFO, E_PENCIL, E_MEDIA, E_TRASH,
-    E_LOADING, E_CHART_UP,
+    E_SETTINGS, E_BOX, E_BROADCAST,
+    E_CHECK, E_CROSS, E_LOADING, E_CHART_UP,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,10 @@ router = Router()
 
 # Temporary storage for in-progress account login flows
 _pending_account_auth: dict = {}  # admin_tg_id -> {'client': TelegramClient, 'phone': str}
+
+
+def _text(message: Message) -> str:
+    return (message.text or "").strip()
 
 
 def _is_admin(config: Config, tg_id: int) -> bool:
@@ -173,7 +179,10 @@ async def handle_add_account_phone(
 ) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    phone = message.text.strip()
+    phone = _text(message)
+    if not phone:
+        await message.answer("❌ Отправь номер телефона текстом.", reply_markup=cancel_kb())
+        return
     client = TelegramClient(
         StringSession(),
         config.USERBOT_API_ID,
@@ -207,13 +216,24 @@ async def handle_add_account_code(
         await state.clear()
         return
     try:
-        await entry["client"].sign_in(entry["phone"], message.text.strip())
+        code = _text(message)
+        if not code:
+            await message.answer("❌ Отправь код текстом.", reply_markup=cancel_kb())
+            return
+        await entry["client"].sign_in(entry["phone"], code)
         session_str = entry["client"].session.save()
         phone = entry["phone"]
         await _cleanup_pending(message.from_user.id)
-        await db.add_accounts([f"{phone}:{session_str}"], message.from_user.id)
-        await db.add_log("account_added", f"phone={phone}", message.from_user.id)
+        added = await db.add_accounts([f"{phone}:{session_str}"], message.from_user.id)
         await state.clear()
+        if not added:
+            await message.answer(
+                f"⚠️ Аккаунт <code>{phone}</code> уже есть в пуле.",
+                parse_mode="HTML",
+                reply_markup=accounts_menu_kb(),
+            )
+            return
+        await db.add_log("account_added", f"phone={phone}", message.from_user.id)
         await message.answer(
             f"✅ Аккаунт <code>{phone}</code> добавлен в пул!",
             parse_mode="HTML",
@@ -242,13 +262,24 @@ async def handle_add_account_2fa(
         await state.clear()
         return
     try:
-        await entry["client"].sign_in(password=message.text.strip())
+        password = _text(message)
+        if not password:
+            await message.answer("❌ Отправь пароль текстом.", reply_markup=cancel_kb())
+            return
+        await entry["client"].sign_in(password=password)
         session_str = entry["client"].session.save()
         phone = entry["phone"]
         await _cleanup_pending(message.from_user.id)
-        await db.add_accounts([f"{phone}:{session_str}"], message.from_user.id)
-        await db.add_log("account_added", f"phone={phone}", message.from_user.id)
+        added = await db.add_accounts([f"{phone}:{session_str}"], message.from_user.id)
         await state.clear()
+        if not added:
+            await message.answer(
+                f"⚠️ Аккаунт <code>{phone}</code> уже есть в пуле.",
+                parse_mode="HTML",
+                reply_markup=accounts_menu_kb(),
+            )
+            return
+        await db.add_log("account_added", f"phone={phone}", message.from_user.id)
         await message.answer(
             f"✅ Аккаунт <code>{phone}</code> добавлен в пул!",
             parse_mode="HTML",
@@ -274,9 +305,9 @@ async def cb_contests(callback: CallbackQuery, config: Config) -> None:
 async def _owner_label(db: Database, tg_id: int) -> str:
     user = await db.get_user_by_tg_id(tg_id)
     if user and user.username:
-        return f"@{user.username}"
+        return html.escape(f"@{user.username}")
     if user and user.first_name:
-        return user.first_name
+        return html.escape(user.first_name)
     return str(tg_id)
 
 
@@ -295,7 +326,14 @@ async def cb_list_contests(callback: CallbackQuery, config: Config, db: Database
     if not contests:
         await callback.message.edit_text("Конкурсов пока нет.", reply_markup=contests_menu_kb())
         return
-    status_icons = {"pending": "🕐", "active": "🟢", "finished": "🏁", "expired": "⏱", "failed": "❌"}
+    status_icons = {
+        "pending": "🕐",
+        "active": "🟢",
+        "reward_pending": "🎁",
+        "finished": "🏁",
+        "expired": "⏱",
+        "failed": "❌",
+    }
     lines = []
     for c in contests[:20]:
         icon = status_icons.get(c.status, "❓")
@@ -317,7 +355,7 @@ async def cb_list_contests(callback: CallbackQuery, config: Config, db: Database
 async def cmd_contest_detail(message: Message, config: Config, db: Database) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    args = message.text.split()
+    args = (message.text or "").split()
     if len(args) < 2 or not args[1].isdigit():
         await message.answer("Использование: /contest <ID>")
         return
@@ -373,14 +411,23 @@ async def cb_contest_finish(callback: CallbackQuery, config: Config) -> None:
 
 
 @router.callback_query(F.data.startswith("contest_finish_confirm:"))
-async def cb_contest_finish_confirm(callback: CallbackQuery, config: Config, db: Database) -> None:
+async def cb_contest_finish_confirm(
+    callback: CallbackQuery, config: Config, db: Database, scheduler
+) -> None:
     if not _is_admin(config, callback.from_user.id):
         await callback.answer()
         return
     contest_id = int(callback.data.split(":")[1])
-    await db.set_contest_status(contest_id, "finished")
+    closed = await scheduler.close_contest(contest_id)
+    if not closed:
+        await callback.answer("Конкурс уже завершён или не найден.", show_alert=True)
+        return
     await db.add_log("contest_finished", f"contest={contest_id}", callback.from_user.id)
-    await callback.message.edit_text(f"🏁 Конкурс #{contest_id} завершён.", reply_markup=back_to_admin_kb())
+    contest = await db.get_contest(contest_id)
+    await callback.message.edit_text(
+        f"🏁 Конкурс #{contest_id} обработан. Статус: {contest.status}.",
+        reply_markup=back_to_admin_kb(),
+    )
     await callback.answer()
 
 
@@ -398,7 +445,7 @@ async def cb_settings(callback: CallbackQuery, config: Config, db: Database) -> 
         f"⚙️ <b>Настройки</b>\n\n"
         f"🏆 Тиры: 10 / 20 / 30 участников (фиксированы)\n"
         f"🕐 Расписание: {start_t or '—'} → {end_t or '—'} (Киев)\n"
-        f"🔍 Regex: {pattern or '(дефолтный)'}"
+        f"🔍 Regex: <code>{html.escape(pattern or '(дефолтный)')}</code>"
     )
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=settings_menu_kb())
     await callback.answer()
@@ -425,10 +472,23 @@ async def cb_set_parse_pattern(callback: CallbackQuery, config: Config, state: F
 async def handle_parse_pattern(message: Message, config: Config, db: Database, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    val = "" if message.text.strip() == "-" else message.text.strip()
+    val = _text(message)
+    val = "" if val == "-" else val
+    if val:
+        if len(val) > 500:
+            await message.answer("❌ Regex слишком длинный (максимум 500 символов).")
+            return
+        try:
+            compiled = re.compile(val)
+        except re.error as exc:
+            await message.answer(f"❌ Ошибка regex: <code>{html.escape(str(exc))}</code>")
+            return
+        if compiled.groups < 1:
+            await message.answer("❌ Regex должен содержать хотя бы одну группу захвата.")
+            return
     await db.set_setting("parse_pattern", val)
     await state.clear()
-    await message.answer(f"✅ Паттерн: <code>{val or '(дефолтный)'}</code>",
+    await message.answer(f"✅ Паттерн: <code>{html.escape(val or '(дефолтный)')}</code>",
                          parse_mode="HTML", reply_markup=settings_menu_kb())
 
 
@@ -452,7 +512,11 @@ async def cb_set_notify_text(callback: CallbackQuery, config: Config, state: FSM
 async def handle_notify_text(message: Message, config: Config, db: Database, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    await db.set_setting("notify_text", message.text)
+    text = message.text or ""
+    if not text:
+        await message.answer("❌ Отправь текст уведомления.")
+        return
+    await db.set_setting("notify_text", text)
     await state.clear()
     await message.answer("✅ Текст уведомления сохранён.", reply_markup=settings_menu_kb())
 
@@ -483,7 +547,7 @@ async def cb_set_piarflow_steps(callback: CallbackQuery, config: Config, state: 
 async def handle_piarflow_steps(message: Message, config: Config, db: Database, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    text = message.text.strip()
+    text = _text(message)
     if text == "-":
         await db.set_setting("piarflow_steps", "")
         await state.clear()
@@ -515,7 +579,13 @@ async def cb_admin_logs(callback: CallbackQuery, config: Config, db: Database) -
         await callback.message.edit_text("Логов пока нет.", reply_markup=back_to_admin_kb())
         await callback.answer()
         return
-    lines = [f"• {l['created_at'][:16]} [{l['action']}] {(l['details'] or '')[:60]}" for l in logs]
+    lines = [
+        "• "
+        + html.escape(
+            f"{l['created_at'][:16]} [{l['action']}] {(l['details'] or '')[:60]}"
+        )
+        for l in logs
+    ]
     await callback.message.edit_text("📋 Последние события:\n\n" + "\n".join(lines), reply_markup=back_to_admin_kb())
     await callback.answer()
 
@@ -529,7 +599,7 @@ async def cb_admin_tutorial(callback: CallbackQuery, config: Config, db: Databas
         return
     text = await db.get_setting("tutorial_text", "")
     video_id = await db.get_setting("tutorial_video_id", "")
-    preview = (text[:100] + "…") if len(text) > 100 else text
+    preview = html.escape((text[:100] + "…") if len(text) > 100 else text)
     status = f"📝 Текст: {preview or '(не задан)'}\n🎥 Видео: {'✅ загружено' if video_id else '❌ нет'}"
     await callback.message.edit_text(
         f"📖 <b>Туториал</b>\n\n{status}",
@@ -609,7 +679,7 @@ async def cb_admin_reviews(callback: CallbackQuery, config: Config, db: Database
     url = await db.get_setting("reviews_url", "")
     await callback.message.edit_text(
         f"⭐ <b>Ссылка отзывов</b>\n\n"
-        f"Текущая: {url or '(не задана)'}\n\n"
+        f"Текущая: {html.escape(url or '(не задана)')}\n\n"
         f"Отправь новую ссылку на канал с отзывами.\n"
         f"Отправь <code>-</code> чтобы убрать кнопку.",
         parse_mode="HTML",
@@ -623,7 +693,13 @@ async def cb_admin_reviews(callback: CallbackQuery, config: Config, db: Database
 async def handle_reviews_url(message: Message, config: Config, db: Database, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    val = "" if message.text.strip() == "-" else message.text.strip()
+    val = _text(message)
+    val = "" if val == "-" else val
+    if val:
+        parsed = urlparse(val)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            await message.answer("❌ Отправь корректную ссылку http:// или https://.")
+            return
     await db.set_setting("reviews_url", val)
     await state.clear()
     await message.answer(
@@ -657,7 +733,11 @@ async def cb_admin_reviews_channel(callback: CallbackQuery, config: Config, db: 
 async def handle_reviews_channel_id(message: Message, config: Config, db: Database, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    val = "" if message.text.strip() == "-" else message.text.strip()
+    val = _text(message)
+    val = "" if val == "-" else val
+    if val and not val.lstrip("-").isdigit():
+        await message.answer("❌ ID канала должен быть числом, например -1001234567890.")
+        return
     await db.set_setting("reviews_channel_id", val)
     await state.clear()
     await message.answer(
@@ -801,7 +881,6 @@ async def cb_admin_promos(callback: CallbackQuery, config: Config, db: Database)
         await callback.answer()
         return
     free = await db.get_free_promo_count()
-    promos = await db.get_all_promos(5)
     issued_count = sum(1 for p in await db.get_all_promos(1000) if p.status == "issued")
     text = (
         f"🎟 <b>Промокоды @feAutoSenderbot</b>\n\n"
@@ -900,7 +979,7 @@ async def cb_set_start_time(callback: CallbackQuery, config: Config, state: FSMC
         return
     await state.set_state(AdminStates.waiting_start_time)
     await callback.message.edit_text(
-        "⏰ Введи время <b>запуска</b> конкурсов (UTC):\n\n"
+        "⏰ Введи время <b>запуска</b> конкурсов (по Киеву):\n\n"
         "Формат: <code>ЧЧ:ММ</code>  (например <code>09:00</code>)\n\n"
         "Отправь <code>-</code> чтобы отключить автозапуск.",
         parse_mode="HTML",
@@ -913,7 +992,7 @@ async def cb_set_start_time(callback: CallbackQuery, config: Config, state: FSMC
 async def handle_start_time(message: Message, config: Config, db: Database, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    val = message.text.strip()
+    val = _text(message)
     if val == "-":
         await db.set_setting("contest_start_time", "")
         await db.set_setting("scheduler_last_launch_date", "")
@@ -928,7 +1007,7 @@ async def handle_start_time(message: Message, config: Config, db: Database, stat
     await db.set_setting("contest_start_time", clean)
     await db.set_setting("scheduler_last_launch_date", "")
     await state.clear()
-    await message.answer(f"✅ Время запуска: <b>{clean}</b> UTC", parse_mode="HTML", reply_markup=settings_menu_kb())
+    await message.answer(f"✅ Время запуска: <b>{clean}</b> по Киеву", parse_mode="HTML", reply_markup=settings_menu_kb())
 
 
 @router.callback_query(F.data == "set_end_time")
@@ -938,7 +1017,7 @@ async def cb_set_end_time(callback: CallbackQuery, config: Config, state: FSMCon
         return
     await state.set_state(AdminStates.waiting_end_time)
     await callback.message.edit_text(
-        "⏰ Введи время <b>завершения</b> конкурсов (UTC):\n\n"
+        "⏰ Введи время <b>завершения</b> конкурсов (по Киеву):\n\n"
         "Формат: <code>ЧЧ:ММ</code>  (например <code>21:00</code>)\n\n"
         "Отправь <code>-</code> чтобы отключить автозавершение.",
         parse_mode="HTML",
@@ -951,7 +1030,7 @@ async def cb_set_end_time(callback: CallbackQuery, config: Config, state: FSMCon
 async def handle_end_time(message: Message, config: Config, db: Database, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    val = message.text.strip()
+    val = _text(message)
     if val == "-":
         await db.set_setting("contest_end_time", "")
         await db.set_setting("scheduler_last_close_date", "")
@@ -966,7 +1045,7 @@ async def handle_end_time(message: Message, config: Config, db: Database, state:
     await db.set_setting("contest_end_time", clean)
     await db.set_setting("scheduler_last_close_date", "")
     await state.clear()
-    await message.answer(f"✅ Время завершения: <b>{clean}</b> UTC", parse_mode="HTML", reply_markup=settings_menu_kb())
+    await message.answer(f"✅ Время завершения: <b>{clean}</b> по Киеву", parse_mode="HTML", reply_markup=settings_menu_kb())
 
 
 # ── Userbot auth ───────────────────────────────────────────────────────────
@@ -987,8 +1066,12 @@ async def handle_auth_phone(message: Message, config: Config, state: FSMContext,
     if not _is_admin(config, message.from_user.id):
         return
     try:
-        await manager.send_code(message.text.strip())
-        await state.update_data(phone=message.text.strip())
+        phone = _text(message)
+        if not phone:
+            await message.answer("Отправь номер телефона текстом.")
+            return
+        await manager.send_code(phone)
+        await state.update_data(phone=phone)
         await state.set_state(AdminStates.auth_code)
         await message.answer("Код отправлен. Введи код из Telegram:")
     except Exception as exc:
@@ -1002,7 +1085,11 @@ async def handle_auth_code(
     if not _is_admin(config, message.from_user.id):
         return
     try:
-        session_str = await manager.sign_in(message.text.strip())
+        code = _text(message)
+        if not code:
+            await message.answer("Отправь код текстом.")
+            return
+        session_str = await manager.sign_in(code)
         await _finish_auth(message, config, db, state, manager, monitor, session_str)
     except SessionPasswordNeededError:
         await state.set_state(AdminStates.auth_password)
@@ -1021,7 +1108,11 @@ async def handle_auth_password(
     if not _is_admin(config, message.from_user.id):
         return
     try:
-        session_str = await manager.sign_in_2fa(message.text.strip())
+        password = _text(message)
+        if not password:
+            await message.answer("Отправь пароль текстом.")
+            return
+        session_str = await manager.sign_in_2fa(password)
         await _finish_auth(message, config, db, state, manager, monitor, session_str)
     except Exception as exc:
         await message.answer(f"Ошибка: {exc}")
@@ -1076,7 +1167,11 @@ async def cb_admin_add_ads(callback: CallbackQuery, config: Config, state: FSMCo
 async def handle_ads_name(message: Message, config: Config, state: FSMContext) -> None:
     if not _is_admin(config, message.from_user.id):
         return
-    await state.update_data(ads_name=message.text.strip())
+    name = _text(message)
+    if not name:
+        await message.answer("❌ Название не может быть пустым.", reply_markup=cancel_kb())
+        return
+    await state.update_data(ads_name=name[:64])
     await state.set_state(AdminStates.waiting_ads_text)
     await message.answer("Введи текст (будет показан пользователям при нажатии на кнопку):", reply_markup=cancel_kb())
 
@@ -1086,7 +1181,11 @@ async def handle_ads_text(message: Message, config: Config, db: Database, state:
     if not _is_admin(config, message.from_user.id):
         return
     data = await state.get_data()
-    await db.add_ads_item(data["ads_type"], data["ads_name"], message.text.strip())
+    text = _text(message)
+    if not text:
+        await message.answer("❌ Текст не может быть пустым.", reply_markup=cancel_kb())
+        return
+    await db.add_ads_item(data["ads_type"], data["ads_name"], text)
     await state.clear()
     items = await db.get_ads_items()
     await message.answer("✅ Добавлено.", reply_markup=admin_ads_kb(items))
