@@ -1,5 +1,8 @@
 import asyncio
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +12,8 @@ from bot.database.db import Database
 from bot.handlers.user import _build_progress_text
 from bot.services.contest_monitor import ContestMonitorService, _parse_button_stats
 from bot.services.contest_scheduler import ContestSchedulerService
+from bot.storage import prepare_storage
+from bot.userbot.manager import UserbotManager
 
 
 class FakeBot:
@@ -17,6 +22,13 @@ class FakeBot:
 
     async def send_message(self, chat_id, text, **kwargs):
         self.messages.append((chat_id, text, kwargs))
+
+    async def get_chat(self, chat_id):
+        return SimpleNamespace(
+            id=chat_id,
+            username=f"user{chat_id}",
+            first_name="Test",
+        )
 
 
 class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
@@ -37,6 +49,36 @@ class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         added = await self.db.add_promo_codes(["ONE", "ONE", "TWO"], 10)
         self.assertEqual(added, 2)
         self.assertEqual(await self.db.get_free_promo_count(), 2)
+
+    async def test_online_backup_contains_current_wal_data(self):
+        await self.db.get_or_create_user(42, "alice", "Alice")
+        backup_path = str(Path(self._tmp.name) / "backup" / "bot.db")
+
+        await self.db.backup_to(backup_path)
+
+        conn = sqlite3.connect(backup_path)
+        try:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(
+                conn.execute("SELECT tg_id FROM users").fetchone()[0],
+                42,
+            )
+        finally:
+            conn.close()
+
+    async def test_scheduler_resolves_missing_user_before_contest_launch(self):
+        scheduler = ContestSchedulerService(
+            FakeBot(),
+            self.db,
+            SimpleNamespace(ADMIN_IDS=[]),
+            manager=None,
+        )
+
+        text = await scheduler._get_username_text(42)
+
+        self.assertEqual(text, "@user42")
+        stored = await self.db.get_user_by_tg_id(42)
+        self.assertEqual(stored.username, "user42")
 
     async def test_purchase_fulfillment_is_idempotent(self):
         await self.db.add_accounts(["+100:session-1", "+200:session-2"], 10)
@@ -278,6 +320,62 @@ class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated.invite_count, 14)
 
 
+class UserbotManagerTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_targeted_entity_warmup_does_not_block_startup(self):
+        entity_started = asyncio.Event()
+        requested_entities = []
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                self.connected = False
+                self.flood_sleep_threshold = kwargs["flood_sleep_threshold"]
+
+            async def connect(self):
+                self.connected = True
+
+            def is_connected(self):
+                return self.connected
+
+            async def is_user_authorized(self):
+                return True
+
+            async def get_me(self):
+                return SimpleNamespace(id=42, username="tester")
+
+            async def get_entity(self, target):
+                requested_entities.append(target)
+                entity_started.set()
+                await asyncio.Event().wait()
+
+            async def disconnect(self):
+                self.connected = False
+
+        config = SimpleNamespace(
+            USERBOT_API_ID=1,
+            USERBOT_API_HASH="hash",
+            USERBOT_SESSION="session",
+            CHANNEL_ID="",
+            CHANNEL_USERNAME="",
+        )
+
+        from unittest.mock import patch
+
+        with (
+            patch("bot.userbot.manager.StringSession", side_effect=lambda value: value),
+            patch("bot.userbot.manager.TelegramClient", FakeClient),
+        ):
+            manager = UserbotManager(config)
+            await asyncio.wait_for(
+                manager.start(SimpleNamespace(poll_active_contests=None)),
+                timeout=0.1,
+            )
+            await asyncio.wait_for(entity_started.wait(), timeout=0.1)
+            self.assertTrue(manager.is_connected)
+            self.assertEqual(requested_entities, ["PiarFlowBot"])
+            self.assertEqual(manager.client.flood_sleep_threshold, 300)
+            await manager.stop()
+
+
 class MigrationTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_ads_table_is_rebuilt_without_losing_data(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -325,6 +423,74 @@ class PureFunctionTestCase(unittest.TestCase):
         self.assertEqual(_parse_button_stats("12 участников · 27"), (12, 27))
         self.assertEqual(_parse_button_stats("12 • 27"), (12, 27))
         self.assertIsNone(_parse_button_stats("без статистики"))
+
+    def test_prepare_storage_migrates_legacy_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "legacy.db"
+            target = root / "persistent" / "bot.db"
+            sessions = root / "persistent" / "sessions"
+            backups = root / "persistent" / "backups"
+
+            conn = sqlite3.connect(source)
+            conn.execute("CREATE TABLE marker (value TEXT)")
+            conn.execute("INSERT INTO marker VALUES ('kept')")
+            conn.commit()
+            conn.close()
+
+            from unittest.mock import patch
+
+            with patch("bot.storage.LEGACY_DATABASE_PATH", source):
+                migrated = prepare_storage(
+                    str(target),
+                    str(sessions),
+                    str(backups),
+                )
+
+            self.assertTrue(migrated)
+            self.assertTrue(sessions.is_dir())
+            self.assertTrue(backups.is_dir())
+            conn = sqlite3.connect(target)
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM marker").fetchone()[0],
+                    "kept",
+                )
+            finally:
+                conn.close()
+
+    def test_bothost_data_dir_is_used_for_persistent_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env.pop("PERSISTENT_DATA_DIR", None)
+            env.pop("DATABASE_PATH", None)
+            env["DATA_DIR"] = tmp
+            output = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    "from bot.config import Config; print(Config.DATABASE_PATH)",
+                ],
+                cwd=Path(__file__).resolve().parent.parent,
+                env=env,
+                text=True,
+            ).strip()
+            self.assertEqual(Path(output), Path(tmp).resolve() / "bot.db")
+
+    def test_userbot_session_accepts_bothost_assignment_format(self):
+        env = os.environ.copy()
+        env["USERBOT_SESSION"] = '"USERBOT_SESSION=test_session_value="'
+        output = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "from bot.config import Config; print(Config.USERBOT_SESSION)",
+            ],
+            cwd=Path(__file__).resolve().parent.parent,
+            env=env,
+            text=True,
+        ).strip()
+        self.assertEqual(output, "test_session_value=")
 
 
 if __name__ == "__main__":

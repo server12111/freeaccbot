@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Optional
 
 from telethon import TelegramClient, events
+from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 
 if TYPE_CHECKING:
@@ -22,6 +23,7 @@ class UserbotManager:
         self._client: Optional[TelegramClient] = None
         self._monitor: Optional["ContestMonitorService"] = None
         self._polling_task: Optional[asyncio.Task] = None
+        self._entity_warmup_task: Optional[asyncio.Task] = None
         self._creation_lock = asyncio.Lock()
         self._auth_client: Optional[TelegramClient] = None
         self._auth_phone: Optional[str] = None
@@ -61,9 +63,24 @@ class UserbotManager:
             except asyncio.CancelledError:
                 pass
             self._polling_task = None
+        if self._entity_warmup_task:
+            self._entity_warmup_task.cancel()
+            try:
+                await self._entity_warmup_task
+            except asyncio.CancelledError:
+                pass
+            self._entity_warmup_task = None
         if self._client and self._client.is_connected():
             await self._client.disconnect()
-        session = StringSession(self._config.USERBOT_SESSION)
+        try:
+            session = StringSession(self._config.USERBOT_SESSION)
+        except ValueError as exc:
+            logger.error(
+                "USERBOT_SESSION has an invalid format. Set the variable value "
+                "to the session string only, without quotes or USERBOT_SESSION= prefix."
+            )
+            self._client = None
+            raise RuntimeError("USERBOT_SESSION has an invalid format") from exc
         self._client = TelegramClient(
             session,
             self._config.USERBOT_API_ID,
@@ -71,6 +88,9 @@ class UserbotManager:
             device_model="Samsung Galaxy S23",
             system_version="Android 13",
             app_version="10.14.1",
+            # Telethon will automatically respect ordinary Telegram cooldowns
+            # instead of immediately retrying and increasing the restriction.
+            flood_sleep_threshold=300,
         )
         await self._client.connect()
         if not await self._client.is_user_authorized():
@@ -84,16 +104,47 @@ class UserbotManager:
             me.id,
             me.username or "<none>",
         )
-        # Populate entity cache so get_messages() works for any subscribed channel
-        try:
-            await self._client.get_dialogs()
-            logger.info("Dialogs loaded — entity cache populated")
-        except Exception as exc:
-            logger.warning("get_dialogs failed: %s", exc)
         self._attach_events()
         self._polling_task = asyncio.create_task(self._fallback_poll_loop())
+        # Never call get_dialogs() here: accounts with many chats may need
+        # dozens of GetDialogs requests and quickly receive FloodWait. Resolve
+        # only the two peers this service actually needs.
+        self._entity_warmup_task = asyncio.create_task(self._warm_required_entities())
+
+    async def _warm_required_entities(self) -> None:
+        targets = [PIARFLOW_BOT]
+        channel_username = (
+            getattr(self._config, "CHANNEL_USERNAME", "") or ""
+        ).strip().lstrip("@")
+        if channel_username:
+            targets.append(channel_username)
+
+        for target in targets:
+            try:
+                entity = await self._client.get_entity(target)
+                if target == PIARFLOW_BOT:
+                    self._pf_entity = entity
+                logger.info("Required Telegram entity cached: %s", target)
+            except asyncio.CancelledError:
+                raise
+            except FloodWaitError as exc:
+                logger.warning(
+                    "Entity cache warm-up paused by Telegram FloodWait (%ss); "
+                    "startup remains active",
+                    exc.seconds,
+                )
+                return
+            except Exception as exc:
+                logger.warning("Cannot pre-load Telegram entity %s: %s", target, exc)
 
     async def stop(self) -> None:
+        if self._entity_warmup_task:
+            self._entity_warmup_task.cancel()
+            try:
+                await self._entity_warmup_task
+            except asyncio.CancelledError:
+                pass
+            self._entity_warmup_task = None
         if self._polling_task:
             self._polling_task.cancel()
             try:
@@ -294,8 +345,11 @@ class UserbotManager:
         MAX_RETRIES = 3
         RETRY_DELAY = 60
 
-        for attempt in range(1, MAX_RETRIES + 1):
-            async with self._creation_lock:
+        # Keep the lock during retries and Telegram cooldowns so a second
+        # contest cannot start another request burst on the same account.
+        async with self._creation_lock:
+            for attempt in range(1, MAX_RETRIES + 1):
+                retry_delay = RETRY_DELAY
                 try:
                     link = await self._run_piarflow_flow(
                         contest_id, participant_number, username_text
@@ -316,6 +370,19 @@ class UserbotManager:
                         "piarflow_contest_failed",
                         f"contest={contest_id} participant={participant_number} attempt={attempt}",
                     )
+                except FloodWaitError as exc:
+                    retry_delay = max(RETRY_DELAY, int(exc.seconds) + 5)
+                    logger.warning(
+                        "Telegram FloodWait for %ss while creating contest #%d; "
+                        "waiting %ss before retry",
+                        exc.seconds,
+                        contest_id,
+                        retry_delay,
+                    )
+                    await db.add_log(
+                        "piarflow_flood_wait",
+                        f"contest={contest_id} attempt={attempt} seconds={exc.seconds}",
+                    )
                 except Exception as exc:
                     logger.exception(
                         "PF attempt %d/%d error for contest %d: %s",
@@ -326,20 +393,23 @@ class UserbotManager:
                         f"contest={contest_id} attempt={attempt} error={exc}",
                     )
 
-            if attempt < MAX_RETRIES:
-                logger.warning(
-                    "PF attempt %d/%d failed, retrying in %ds", attempt, MAX_RETRIES, RETRY_DELAY
-                )
-                if status_message:
-                    try:
-                        await status_message.edit_text(
-                            f"⏳ PiarFlowBot не отвечает — попытка {attempt}/{MAX_RETRIES}.\n"
-                            f"Повторяем через {RETRY_DELAY} сек...\n\n"
-                            f"Пожалуйста, подожди — бот работает 🔄"
-                        )
-                    except Exception:
-                        pass
-                await asyncio.sleep(RETRY_DELAY)
+                if attempt < MAX_RETRIES:
+                    logger.warning(
+                        "PF attempt %d/%d failed, retrying in %ds",
+                        attempt,
+                        MAX_RETRIES,
+                        retry_delay,
+                    )
+                    if status_message:
+                        try:
+                            await status_message.edit_text(
+                                f"⏳ PiarFlowBot не отвечает — попытка {attempt}/{MAX_RETRIES}.\n"
+                                f"Повторяем через {retry_delay} сек...\n\n"
+                                f"Пожалуйста, подожди — бот работает 🔄"
+                            )
+                        except Exception:
+                            pass
+                    await asyncio.sleep(retry_delay)
 
         return None
 

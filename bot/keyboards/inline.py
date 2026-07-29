@@ -129,6 +129,7 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
         _btn("Настройки", "admin_settings", _S_PRI, I_SETTINGS),
         _btn("Рассылка", "admin_broadcast", _S_PRI, I_BROADCAST),
         _btn("Логи", "admin_logs", _S_PRI, I_FILE),
+        _btn("Скачать БД", "admin_export_db", _S_PRI, I_FILE),
         _btn("Реклама", "admin_ads", _S_PRI, I_BROADCAST),
     )
     builder.adjust(2)

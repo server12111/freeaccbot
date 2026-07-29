@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 import signal
 import sys
 
@@ -23,6 +22,7 @@ from bot.userbot.manager import UserbotManager
 from bot.services.account_issuer import AccountIssuerService
 from bot.services.contest_monitor import ContestMonitorService
 from bot.services.contest_scheduler import ContestSchedulerService
+from bot.storage import prepare_storage
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +37,13 @@ async def main() -> None:
     config = Config()
     config.validate()
 
-    os.makedirs(os.path.dirname(config.DATABASE_PATH) or ".", exist_ok=True)
-    os.makedirs(config.SESSIONS_PATH, exist_ok=True)
+    migrated = prepare_storage(
+        config.DATABASE_PATH,
+        config.SESSIONS_PATH,
+        config.BACKUPS_PATH,
+    )
+    if migrated:
+        logger.info("Legacy database migrated to %s", config.DATABASE_PATH)
 
     db = Database(config.DATABASE_PATH)
     await db.init()
@@ -63,8 +68,12 @@ async def main() -> None:
     dp["monitor"] = monitor
     dp["scheduler"] = scheduler
 
-    dp.update.middleware(UserMiddleware())
-    dp.update.middleware(SubscriptionMiddleware())
+    # These middlewares need Message/CallbackQuery objects, not the outer
+    # Update wrapper, so they must be registered on the matching observers.
+    dp.message.middleware(UserMiddleware())
+    dp.callback_query.middleware(UserMiddleware())
+    dp.message.middleware(SubscriptionMiddleware())
+    dp.callback_query.middleware(SubscriptionMiddleware())
     setup_routers(dp)
 
     # Global error handler — logs every unhandled exception and answers pending callbacks

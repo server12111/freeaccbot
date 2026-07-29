@@ -1,12 +1,15 @@
+import asyncio
 import html
 import logging
+import os
 import re
+import tempfile
 from urllib.parse import urlparse
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message, CallbackQuery, FSInputFile
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError
@@ -111,6 +114,42 @@ async def cb_admin_menu(callback: CallbackQuery, config: Config, db: Database, s
         reply_markup=admin_menu_kb(),
     )
     await callback.answer()
+
+
+# ── Database backup ────────────────────────────────────────────────────────
+
+async def _send_database_backup(message: Message, db: Database) -> None:
+    fd, backup_path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        await db.backup_to(backup_path)
+        await message.answer_document(
+            FSInputFile(backup_path, filename="freeacc_backup.db"),
+            caption="📦 Целостная резервная копия базы данных",
+        )
+    finally:
+        try:
+            await asyncio.to_thread(os.remove, backup_path)
+        except FileNotFoundError:
+            pass
+
+
+@router.message(Command("backup"))
+async def cmd_backup(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(config, message.from_user.id):
+        return
+    await _send_database_backup(message, db)
+
+
+@router.callback_query(F.data == "admin_export_db")
+async def cb_admin_export_db(
+    callback: CallbackQuery, config: Config, db: Database
+) -> None:
+    if not _is_admin(config, callback.from_user.id):
+        await callback.answer("⛔ Нет доступа.", show_alert=True)
+        return
+    await callback.answer("Создаю резервную копию...")
+    await _send_database_backup(callback.message, db)
 
 
 # ── Accounts ───────────────────────────────────────────────────────────────
@@ -1080,7 +1119,12 @@ async def handle_auth_phone(message: Message, config: Config, state: FSMContext,
 
 @router.message(AdminStates.auth_code)
 async def handle_auth_code(
-    message: Message, config: Config, db: Database, state: FSMContext, manager, monitor
+    message: Message,
+    config: Config,
+    db: Database,
+    state: FSMContext,
+    manager,
+    monitor,
 ) -> None:
     if not _is_admin(config, message.from_user.id):
         return
@@ -1103,7 +1147,12 @@ async def handle_auth_code(
 
 @router.message(AdminStates.auth_password)
 async def handle_auth_password(
-    message: Message, config: Config, db: Database, state: FSMContext, manager, monitor
+    message: Message,
+    config: Config,
+    db: Database,
+    state: FSMContext,
+    manager,
+    monitor,
 ) -> None:
     if not _is_admin(config, message.from_user.id):
         return
@@ -1119,12 +1168,17 @@ async def handle_auth_password(
         await state.clear()
 
 
-async def _finish_auth(message, config, db, state, manager, monitor, session_str: str) -> None:
+async def _finish_auth(
+    message, config, db, state, manager, monitor, session_str: str
+) -> None:
     config.USERBOT_SESSION = session_str
     manager._config = config
+    manager._monitor = monitor
     await manager._connect()
-    if monitor:
-        manager._monitor = monitor
+    if not manager.is_connected:
+        raise RuntimeError(
+            "Сессия создана, но userbot не подключился. Повтори /auth."
+        )
     await state.clear()
     await db.add_log("userbot_authorized", f"admin={message.from_user.id}", message.from_user.id)
     await message.answer(
@@ -1132,6 +1186,11 @@ async def _finish_auth(message, config, db, state, manager, monitor, session_str
         f"Сохрани в .env:\n<code>USERBOT_SESSION={session_str}</code>",
         parse_mode="HTML",
     )
+    if await db.get_pending_contests():
+        await message.answer(
+            "⏳ В очереди остались конкурсы. Запусти их через расписание "
+            "после сохранения USERBOT_SESSION и перезапуска сервера."
+        )
 
 
 # ── Ads management ─────────────────────────────────────────────────────────

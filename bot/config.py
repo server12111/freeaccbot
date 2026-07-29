@@ -8,6 +8,13 @@ load_dotenv()
 _BASE = Path(__file__).resolve().parent.parent
 
 
+def _absolute_path(value: str | None, default: Path) -> str:
+    path = Path(value).expanduser() if value else default
+    if not path.is_absolute():
+        path = _BASE / path
+    return str(path.resolve())
+
+
 def _admin_ids() -> list[int]:
     raw = os.getenv("ADMIN_IDS", "")
     result = []
@@ -16,6 +23,15 @@ def _admin_ids() -> list[int]:
         if part.isdigit():
             result.append(int(part))
     return result
+
+
+def _userbot_session() -> str:
+    value = os.getenv("USERBOT_SESSION", "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1].strip()
+    if value.startswith("USERBOT_SESSION="):
+        value = value.split("=", 1)[1].strip()
+    return value
 
 
 def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
@@ -33,12 +49,23 @@ class Config:
     BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
     ADMIN_IDS: list[int] = _admin_ids()
 
-    DATABASE_PATH: str = os.getenv("DATABASE_PATH", str(_BASE / "data" / "bot.db"))
-    SESSIONS_PATH: str = os.getenv("SESSIONS_PATH", str(_BASE / "data" / "sessions"))
+    DATA_PATH: str = _absolute_path(
+        os.getenv("PERSISTENT_DATA_DIR") or os.getenv("DATA_DIR"),
+        _BASE / "data",
+    )
+    DATABASE_PATH: str = _absolute_path(
+        os.getenv("DATABASE_PATH"), Path(DATA_PATH) / "bot.db"
+    )
+    SESSIONS_PATH: str = _absolute_path(
+        os.getenv("SESSIONS_PATH"), Path(DATA_PATH) / "sessions"
+    )
+    BACKUPS_PATH: str = _absolute_path(
+        os.getenv("BACKUPS_PATH"), Path(DATA_PATH) / "backups"
+    )
 
     USERBOT_API_ID: int = _env_int("USERBOT_API_ID", 0)
     USERBOT_API_HASH: str = os.getenv("USERBOT_API_HASH", "")
-    USERBOT_SESSION: str = os.getenv("USERBOT_SESSION", "")
+    USERBOT_SESSION: str = _userbot_session()
 
     INVITE_THRESHOLD: int = _env_int("INVITE_THRESHOLD", 10, minimum=1)
     CHANNEL_ID: str = os.getenv("CHANNEL_ID", "")

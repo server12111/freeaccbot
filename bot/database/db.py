@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from pathlib import Path
 import aiosqlite
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -9,6 +10,10 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _prepare_backup_destination(destination_path: str) -> None:
+    Path(destination_path).resolve().parent.mkdir(parents=True, exist_ok=True)
 
 
 class Database:
@@ -124,6 +129,13 @@ class Database:
     async def close(self) -> None:
         if self._conn:
             await self._conn.close()
+            self._conn = None
+
+    async def backup_to(self, destination_path: str) -> None:
+        """Create a consistent online backup, including committed WAL data."""
+        await asyncio.to_thread(_prepare_backup_destination, destination_path)
+        async with aiosqlite.connect(destination_path) as destination:
+            await self._conn.backup(destination)
 
     @asynccontextmanager
     async def _transaction(self):

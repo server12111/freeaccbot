@@ -279,6 +279,11 @@ async def cb_confirm_create_contest(
 ) -> None:
     user = callback.from_user
     await callback.answer()
+    await db.get_or_create_user(
+        tg_id=user.id,
+        username=user.username,
+        first_name=user.first_name,
+    )
 
     existing = await db.get_user_current_contest(user.id)
     if existing:

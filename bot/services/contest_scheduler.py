@@ -146,6 +146,16 @@ class ContestSchedulerService:
 
     async def _get_username_text(self, tg_id: int) -> str:
         user = await self._db.get_user_by_tg_id(tg_id)
+        if user is None:
+            try:
+                chat = await self._bot.get_chat(tg_id)
+                user, _ = await self._db.get_or_create_user(
+                    tg_id=tg_id,
+                    username=getattr(chat, "username", None),
+                    first_name=getattr(chat, "first_name", None),
+                )
+            except Exception as exc:
+                logger.warning("Cannot resolve contest owner %s: %s", tg_id, exc)
         if user:
             if user.username:
                 return f"@{user.username}"

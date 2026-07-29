@@ -1,5 +1,9 @@
 data/
 sessions/
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
 *.session
 *.session-journal
 .env
