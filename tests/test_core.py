@@ -261,6 +261,40 @@ class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         await scheduler._retry_pending_rewards()
         self.assertEqual(await self.db.get_issued_accounts_count(), 1)
 
+    async def test_contest_reward_shortage_notifies_admin_with_details(self):
+        bot = FakeBot()
+        config = SimpleNamespace(ADMIN_IDS=[999])
+        scheduler = ContestSchedulerService(bot, self.db, config, manager=None)
+        contest = await self.db.create_contest(42, "-1001", 10, 1, "active")
+        await self.db.update_contest_invite_count(contest.id, 10)
+
+        self.assertTrue(await scheduler.close_contest(contest.id))
+
+        admin_messages = [text for chat_id, text, _ in bot.messages if chat_id == 999]
+        self.assertEqual(len(admin_messages), 1)
+        self.assertIn("основной аккаунт (слот 1) — нет в наличии", admin_messages[0])
+        self.assertIn("аккаунтов — 0", admin_messages[0])
+        self.assertIn(f"Конкурс #{contest.id}", admin_messages[0])
+
+        # Retrying while still out of stock must not spam a second admin alert.
+        await scheduler._retry_pending_rewards()
+        admin_messages_after_retry = [
+            text for chat_id, text, _ in bot.messages if chat_id == 999
+        ]
+        self.assertEqual(len(admin_messages_after_retry), 1)
+
+    async def test_referral_reward_shortage_notifies_admin_with_details(self):
+        bot = FakeBot()
+        config = SimpleNamespace(ADMIN_IDS=[999])
+        scheduler = ContestSchedulerService(bot, self.db, config, manager=None)
+
+        await scheduler._issue_referral_reward(42)
+
+        admin_messages = [text for chat_id, text, _ in bot.messages if chat_id == 999]
+        self.assertEqual(len(admin_messages), 1)
+        self.assertIn("Не хватает: 1 аккаунт", admin_messages[0])
+        self.assertIn("свободно в пуле: 0", admin_messages[0])
+
     async def test_contest_uses_its_stored_dynamic_threshold(self):
         bot = FakeBot()
         scheduler = ContestSchedulerService(

@@ -542,6 +542,7 @@ async def cb_check_payment(
             reply_markup=back_to_menu_kb(),
         )
         return
+    was_awaiting_stock = purchase.status == "paid_pending_stock"
 
     from bot.services.account_issuer import AccountIssuerService
     issuer = AccountIssuerService(callback.bot, db, config)
@@ -626,6 +627,24 @@ async def cb_check_payment(
             reply_markup=back_to_menu_kb(),
         )
         await db.add_log("buy_no_stock", f"user={callback.from_user.id} invoice={invoice_id}")
+        if not was_awaiting_stock:
+            acc_count = await db.get_free_accounts_count()
+            uname = html.escape(
+                f"@{callback.from_user.username}"
+                if callback.from_user.username
+                else str(callback.from_user.id)
+            )
+            for admin_id in config.ADMIN_IDS:
+                try:
+                    await callback.bot.send_message(
+                        admin_id,
+                        "⚠️ Оплата подтверждена, но аккаунты закончились!\n"
+                        f"Покупатель: {uname} (invoice {invoice_id})\n"
+                        f"Не хватает: 1 аккаунт (свободно в пуле: {acc_count}).",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
         return
     if account is None:
         await callback.message.edit_text(

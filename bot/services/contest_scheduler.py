@@ -322,7 +322,7 @@ class ContestSchedulerService:
         )
 
         if tier >= base:
-            complete = await self._issue_tier_rewards(contest, tier)
+            complete, missing = await self._issue_tier_rewards(contest, tier)
             if complete:
                 await self._db.set_contest_status(contest.id, "finished")
                 await self._handle_referral_win(contest.owner_tg_id)
@@ -337,8 +337,13 @@ class ContestSchedulerService:
                     )
                 except Exception:
                     pass
+                acc_count = await self._db.get_free_accounts_count()
+                promo_count = await self._db.get_free_promo_count()
+                missing_lines = "\n".join(f"• {m}" for m in missing)
                 await self._notify_admins(
-                    f"⚠️ Награда конкурса #{contest.id} ожидает пополнения пула."
+                    f"⚠️ <b>Конкурс #{contest.id}: награда выдана не полностью</b>\n"
+                    f"{missing_lines}\n\n"
+                    f"Свободно в пуле: аккаунтов — {acc_count}, промокодов — {promo_count}."
                 )
         else:
             await self._db.set_contest_status(contest.id, "expired")
@@ -357,7 +362,7 @@ class ContestSchedulerService:
 
         logger.info("Scheduler: contest #%d closed (count=%d, tier=%d)", contest.id, count, tier)
 
-    async def _issue_tier_rewards(self, contest, tier: int) -> bool:
+    async def _issue_tier_rewards(self, contest, tier: int) -> tuple[bool, list[str]]:
         user_tg_id = contest.owner_tg_id
         contest_id = contest.id
         count = max(0, contest.invite_count - contest.invite_count_offset)
@@ -376,6 +381,7 @@ class ContestSchedulerService:
             else (TIER_20_TEXT if tier >= base * 2 else TIER_10_TEXT)
         )
         complete = True
+        missing: list[str] = []
 
         state1, account1 = await self._db.claim_contest_reward_account(
             contest_id, 1, user_tg_id, user_username
@@ -385,7 +391,7 @@ class ContestSchedulerService:
                 account1.id
             )
             if previous_delivery_state is None:
-                return False
+                return False, missing
             parts = account1.data.split(":", 1)
             phone1 = parts[0].strip()
             try:
@@ -426,10 +432,14 @@ class ContestSchedulerService:
                 )
                 logger.warning("Cannot deliver contest account #%s: %s", account1.id, exc)
                 complete = False
+                missing.append(
+                    "основной аккаунт (слот 1) — ошибка отправки, будет повторная попытка"
+                )
             else:
                 await self._check_low_stock()
         elif account1 is None:
             complete = False
+            missing.append("основной аккаунт (слот 1) — нет в наличии")
 
         if tier >= base * 2:
             promo_state, promo = await self._db.claim_contest_reward_promo(
@@ -437,7 +447,7 @@ class ContestSchedulerService:
             )
             if promo and promo_state == "pending_delivery":
                 if not await self._db.begin_promo_delivery(promo.id):
-                    return False
+                    return False, missing
                 try:
                     await self._bot.send_message(
                         user_tg_id,
@@ -456,10 +466,14 @@ class ContestSchedulerService:
                     )
                     logger.warning("Cannot deliver contest promo #%s: %s", promo.id, exc)
                     complete = False
+                    missing.append(
+                        "промокод @feAutoSenderbot — ошибка отправки, будет повторная попытка"
+                    )
                 else:
                     await self._check_low_stock()
             elif promo is None:
                 complete = False
+                missing.append("промокод @feAutoSenderbot — нет в наличии")
                 logger.warning("No promo available for contest #%s", contest_id)
 
         if tier >= base * 3:
@@ -471,7 +485,7 @@ class ContestSchedulerService:
                     account2.id
                 )
                 if previous_delivery_state is None:
-                    return False
+                    return False, missing
                 parts2 = account2.data.split(":", 1)
                 phone2 = parts2[0].strip()
                 try:
@@ -495,15 +509,19 @@ class ContestSchedulerService:
                     )
                     logger.warning("Cannot deliver contest account #%s: %s", account2.id, exc)
                     complete = False
+                    missing.append(
+                        "второй аккаунт (слот 2) — ошибка отправки, будет повторная попытка"
+                    )
                 else:
                     await self._check_low_stock()
             elif account2 is None:
                 complete = False
+                missing.append("второй аккаунт (слот 2) — нет в наличии")
 
         if complete:
             await self._send_warmup_message(user_tg_id, display_name)
             await self._send_review_request(user_tg_id)
-        return complete
+        return complete, missing
 
     async def _retry_pending_rewards(self) -> None:
         from bot.services.account_issuer import AccountIssuerService
@@ -669,6 +687,8 @@ class ContestSchedulerService:
                 )
             except Exception:
                 pass
+            acc_count = await self._db.get_free_accounts_count()
             await self._notify_admins(
-                f"⚠️ Реферальная награда для {referrer_tg_id} — аккаунты закончились!"
+                f"⚠️ Реферальная награда для {referrer_tg_id} — аккаунты закончились!\n"
+                f"Не хватает: 1 аккаунт (свободно в пуле: {acc_count})."
             )
